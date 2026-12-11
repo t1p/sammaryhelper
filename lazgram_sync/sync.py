@@ -15,12 +15,16 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import logging
+import os
+
+import asyncpg
 from typing import Any, Optional
 
 from Sammaryhelper.db_handler import DatabaseHandler
 
-from .config import ChatTarget, LazgramConfig, SyncJobConfig
+from .config import ChatTarget, LazgramConfig, SyncJobConfig, require_allowed_job
 from .lazgram_client import LazgramClient
+from .history import read_history
 from .mapping import (
     build_dialog,
     build_message,
@@ -38,6 +42,7 @@ class ChatSyncResult:
     chat_id: Optional[int]
     label: str
     messages_fetched: int = 0
+    messages_written: int = 0
     pages_fetched: int = 0
     hit_max_pages: bool = False
     error: Optional[str] = None
@@ -72,7 +77,7 @@ async def _write_to_tg_map(
     chat_id: int,
 ) -> None:
     """Запись чата и сообщений в схему tg_map (message_cache)."""
-    async with connection_pool.acquire() as conn:
+    async with connection_pool.acquire() as conn, conn.transaction():
         # Вставляем чат в tg_map.chat
         chat_row = build_tg_map_chat(chat, account_key)
         await conn.execute(
@@ -118,7 +123,9 @@ async def _write_to_tg_map(
                 ON CONFLICT (account_key, chat_id, message_id) DO UPDATE
                 SET text = EXCLUDED.text,
                     sender_id = EXCLUDED.sender_id,
-                    raw_json = EXCLUDED.raw_json
+                    raw_json = EXCLUDED.raw_json,
+                    sent_at = EXCLUDED.sent_at,
+                    cached_at = now()
                 """,
                 msg_row["account_key"],
                 msg_row["chat_id"],
@@ -234,6 +241,9 @@ async def run_sync(
     db_config: Optional[Any] = None,
     lazgram_extra_env: Optional[dict[str, str]] = None,
 ) -> SyncSummary:
+    require_allowed_job(job)
+    if job.cache_enabled and db_config is None:
+        return await _run_cache_sync(job, lazgram_config, dry_run, lazgram_extra_env)
     lazgram_config = lazgram_config or LazgramConfig.load()
     lazgram_config.validate()
 
@@ -313,3 +323,122 @@ async def run_sync(
         return summary
     finally:
         await db.close()
+
+
+async def _save_sync_state(pool, account_key, chat_id, cursor, *, complete=False,
+                           reason=None, error=None, backfill=False, head=None, boundary=None):
+    # Only a completed bridge can advance sync_head_id; max(cache) is diagnostic.
+    finished = complete or reason in {"since_boundary","incremental_boundary"}
+    async with pool.acquire() as conn:
+        await conn.execute("""
+            INSERT INTO tg_map.chat_sync_state AS s
+              (account_key,chat_id,last_message_id,oldest_message_id,resume_from_message_id,
+               is_complete,hit_limit,limit_reason,synced_at,last_error,backfill_started,
+               sync_head_id,pending_head_id,incremental_boundary_id,incremental_cursor,history_complete)
+            SELECT $1,$2,max(message_id),min(message_id),CASE WHEN $7 THEN $3::bigint END,
+              $4,$5,$6,now(),NULL,$7,CASE WHEN $10 THEN $8::bigint END,
+              CASE WHEN NOT $10 THEN $8::bigint END,
+              CASE WHEN NOT $7 AND NOT $10 THEN $9::bigint END,
+              CASE WHEN NOT $7 AND NOT $10 THEN $3::bigint END,$4
+            FROM tg_map.message_cache WHERE account_key=$1 AND chat_id=$2
+            ON CONFLICT(account_key,chat_id) DO UPDATE SET
+              last_message_id=EXCLUDED.last_message_id,oldest_message_id=EXCLUDED.oldest_message_id,
+              resume_from_message_id=CASE WHEN $7 THEN
+                CASE WHEN s.backfill_started THEN LEAST(s.resume_from_message_id,EXCLUDED.resume_from_message_id)
+                  ELSE EXCLUDED.resume_from_message_id END ELSE s.resume_from_message_id END,
+              backfill_started=s.backfill_started OR $7,
+              sync_head_id=CASE WHEN $10 THEN GREATEST(s.sync_head_id,$8) ELSE s.sync_head_id END,
+              pending_head_id=CASE WHEN $10 THEN NULL ELSE COALESCE(s.pending_head_id,$8) END,
+              incremental_boundary_id=CASE WHEN $7 THEN s.incremental_boundary_id
+                WHEN $10 THEN NULL ELSE COALESCE(s.incremental_boundary_id,$9) END,
+              incremental_cursor=CASE WHEN $7 THEN s.incremental_cursor
+                WHEN $10 THEN NULL ELSE $3 END,
+              history_complete=s.history_complete OR $4,
+              is_complete=(s.history_complete OR $4) AND $10
+                AND COALESCE(EXCLUDED.last_message_id <= GREATEST(s.sync_head_id,$8),true),
+              hit_limit=CASE WHEN $7 THEN EXCLUDED.hit_limit ELSE s.hit_limit END,
+              limit_reason=EXCLUDED.limit_reason,synced_at=now(),last_error=NULL
+        """, account_key,chat_id,cursor,complete,
+            reason in {"max_pages","requested_limit","no_progress","since_boundary"},reason,
+            backfill,head,boundary,finished)
+
+
+async def _run_cache_sync(job, config=None, dry_run=False, extra_env=None):
+    """Основной sync пишет только tg_map под tg_map_rw; старый public-путь остаётся при cache_enabled=false."""
+    config = config or LazgramConfig.load()
+    config.validate()
+    summary = SyncSummary(account_id=job.account_id,dry_run=dry_run)
+    pool = await asyncpg.create_pool(host=os.environ.get("TG_ARCHIVE_DB_HOST","localhost"),
+        port=int(os.environ.get("TG_ARCHIVE_DB_PORT","5432")),
+        database=os.environ.get("TG_ARCHIVE_DB_NAME","telegram_summarizer"),
+        user="tg_map_rw",password=os.environ.get("TG_MAP_RW_PASSWORD"),
+        passfile=os.environ.get("PGPASSFILE"),min_size=1,max_size=2,
+        server_settings={"statement_timeout":"10000"})
+    try:
+        async with pool.acquire() as lock:
+            account=await lock.fetchrow("SELECT archive_account_id,lazgram_account FROM tg_map.account WHERE account_key=$1",job.account_key)
+            if not account or account["archive_account_id"] != job.account_id or account["lazgram_account"] != config.account:
+                raise ValueError("account_key/account_id/LazGram profile не соответствуют tg_map.account")
+            locked=await lock.fetchval("SELECT pg_try_advisory_lock(hashtext($1))","tg-archive:"+job.account_key)
+            if not locked:
+                raise RuntimeError("Другой sync этого аккаунта уже работает")
+            started_at = datetime.datetime.now(datetime.timezone.utc)
+            try:
+                async with LazgramClient(config,extra_env=extra_env) as client:
+                    for target in job.chats:
+                        result=ChatSyncResult(target.chat_id,target.label())
+                        summary.results.append(result)
+                        try:
+                            state=await lock.fetchrow("SELECT * FROM tg_map.chat_sync_state WHERE account_key=$1 AND chat_id=$2",job.account_key,target.chat_id) if target.chat_id is not None else None
+                            meta=await lock.fetchrow("SELECT chat_id AS id,chat_type AS type,title_live AS title,username FROM tg_map.chat WHERE account_key=$1 AND chat_id=$2",job.account_key,target.chat_id) if target.chat_id is not None else None
+                            incremental_pending = state is not None and state.get("incremental_cursor") is not None
+                            backfilling = not incremental_pending and (job.backfill or not state or state.get("sync_head_id") is None or (
+                                state.get("backfill_started",False) and state.get("limit_reason") in {"checkpoint","max_pages","requested_limit"}))
+                            resuming = incremental_pending or (backfilling and state and state.get("backfill_started",False))
+                            head = state.get("pending_head_id") if resuming else None
+                            boundary = (state.get("incremental_boundary_id") if incremental_pending else state.get("sync_head_id")) if state and not backfilling else None
+                            cursor = state["incremental_cursor"] if incremental_pending else (state["resume_from_message_id"] if resuming else None)
+                            async def write_page(chat_id,messages,cursor):
+                                nonlocal head
+                                if head is None and messages:
+                                    head=max(m["id"] for m in messages)
+                                result.chat_id=chat_id
+                                result.messages_fetched += len(messages)
+                                result.pages_fetched += 1
+                                if dry_run:
+                                    return
+                                chat=dict(meta) if meta else {"id":chat_id}
+                                await _write_to_tg_map(pool,job.account_key,chat,messages,chat_id)
+                                result.messages_written += len(messages)
+                                # A crash between data commit and checkpoint only replays one idempotent page.
+                                await _save_sync_state(pool,job.account_key,chat_id,cursor,reason="checkpoint",backfill=backfilling,head=head,boundary=boundary)
+                            data=await read_history(client,target.chat_id,target.username,
+                                limit=job.max_pages*100,max_pages=job.max_pages,since=_to_epoch(target.since),
+                                from_message_id=cursor, stop_id=boundary,
+                                on_page=write_page)
+                            result.chat_id=data["chatId"]
+                            result.messages_fetched=len(data["messages"])
+                            result.pages_fetched=data["pages"]
+                            result.hit_max_pages=data["limit_reason"] in {"max_pages","requested_limit"}
+                            if not dry_run and result.chat_id is not None:
+                                await _save_sync_state(pool,job.account_key,result.chat_id,data["cursor"],
+                                    complete=data["complete"],reason=data["limit_reason"],backfill=backfilling,head=head,boundary=boundary)
+                            logger.info("chat_sync chat_id=%s rows=%s pages=%s reason=%s",result.chat_id,result.messages_fetched,result.pages_fetched,data["limit_reason"])
+                        except Exception as exc:
+                            result.error=str(exc)
+                            logger.warning("chat_sync_failed chat_id=%s error_type=%s",target.chat_id,type(exc).__name__)
+                            if not dry_run and result.chat_id is not None:
+                                await pool.execute("""INSERT INTO tg_map.chat_sync_state(account_key,chat_id,last_error)
+                                    VALUES($1,$2,$3) ON CONFLICT(account_key,chat_id)
+                                    DO UPDATE SET last_error=EXCLUDED.last_error""",job.account_key,result.chat_id,type(exc).__name__)
+                if not dry_run:
+                    failed=any(r.error for r in summary.results)
+                    await lock.execute("""INSERT INTO tg_map.sync_run(source,started_at,finished_at,rows_seen,rows_written,status,error)
+                        VALUES('lazgram_sync',$4,now(),$1,$5,$2,$3)""",summary.total_messages,
+                        "partial" if failed else "success","Ошибка одного или нескольких чатов" if failed else None,
+                        started_at,sum(r.messages_written for r in summary.results))
+            finally:
+                await lock.execute("SELECT pg_advisory_unlock(hashtext($1))","tg-archive:"+job.account_key)
+    finally:
+        await pool.close()
+    return summary

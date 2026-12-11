@@ -124,6 +124,7 @@ async def test_get_recent_messages_cache_hit():
         "cached_at": datetime.datetime.now(datetime.timezone.utc),
     }
     mock_conn.fetch = AsyncMock(return_value=[cached_msg])
+    mock_conn.fetchrow = AsyncMock(return_value=None)
 
     db.pool = MagicMock()
     db.pool.acquire = MagicMock()
@@ -210,6 +211,7 @@ async def test_get_recent_messages_with_source_field():
         "cached_at": datetime.datetime.now(datetime.timezone.utc),
     }
     mock_conn.fetch = AsyncMock(return_value=[cached_msg])
+    mock_conn.fetchrow = AsyncMock(return_value=None)
 
     db.pool = MagicMock()
     db.pool.acquire = MagicMock()
@@ -473,6 +475,7 @@ async def test_try_lazgram_fallback_uses_profile_not_cache_key(monkeypatch):
 async def test_stale_cache_refresh_and_failure_keeps_cache():
     db = ArchiveDB(ArchiveConfig(cache_ttl_seconds=60))
     old = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)
+    db.get_sync_state = AsyncMock(return_value={})
     db.get_cached_messages = AsyncMock(return_value={"has_cached": True, "cached_at": old, "messages": [{"id": 1}]})
     db._try_lazgram_fallback = AsyncMock(return_value={"source": "live", "messages": [{"id": 2}]})
     assert (await db.get_recent_messages(100))["source"] == "live"
@@ -489,7 +492,7 @@ async def test_fresh_cache_does_not_call_live():
     now = datetime.datetime.now(datetime.timezone.utc)
     db.get_cached_messages = AsyncMock(return_value={"has_cached": True, "cached_at": now, "messages": [{"id": 1}]})
     db._try_lazgram_fallback = AsyncMock()
-    assert (await db.get_recent_messages(100))["source"] == "cache"
+    assert (await db.get_recent_messages(100, limit=1))["source"] == "cache"
     db._try_lazgram_fallback.assert_not_called()
     with pytest.raises(ValueError):
         await db.get_recent_messages(100, limit=-1)
@@ -502,6 +505,21 @@ def test_cache_ttl_validation_and_resolver_freshness():
     row = db._chat_candidates([{"chat_id": 1, "last_seen": None}], "id")[0]
     assert row["_freshness"]["stale"] is True
     assert row["_freshness"]["confidence"] == "low"
+    assert row["_freshness"]["reason"] == "metadata_refresh_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_thin_fresh_cache_refills_unless_complete():
+    db=ArchiveDB(ArchiveConfig())
+    now=datetime.datetime.now(datetime.timezone.utc)
+    db.get_cached_messages=AsyncMock(return_value={"has_cached":True,"cached_at":now,"messages":[{"id":1}]})
+    db.get_sync_state=AsyncMock(return_value={"is_complete":False})
+    db._try_lazgram_fallback=AsyncMock(return_value={"source":"live","messages":[{"id":1},{"id":2}]})
+    assert (await db.get_recent_messages(100,limit=2))["source"]=="live"
+    db.get_sync_state.return_value={"is_complete":True}
+    db._try_lazgram_fallback.reset_mock()
+    assert (await db.get_recent_messages(100,limit=2))["source"]=="cache"
+    db._try_lazgram_fallback.assert_not_called()
 
 
 @pytest.mark.asyncio

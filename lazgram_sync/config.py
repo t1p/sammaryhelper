@@ -74,6 +74,7 @@ class SyncJobConfig:
     account_id: str
     since: Optional[datetime.datetime]
     chats: list[ChatTarget] = field(default_factory=list)
+    backfill: bool = False
     max_pages: int = 200
     cache_enabled: bool = True  # Читается из LAZGRAM_CACHE_ENABLED
     account_key: str = "igor"  # Ключ аккаунта для tg_map (default: "igor")

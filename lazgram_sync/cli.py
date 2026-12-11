@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import asyncio
 import logging
 import sys
@@ -21,6 +22,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--node-bin", default=None, help="Путь до node (по умолчанию 'node')")
     parser.add_argument("--mcp-script", default=None, help="Путь до lazgram-node/src/interface/mcp/lazgram-mcp.mjs")
     parser.add_argument("--account", default=None, help="Id аккаунта LazGram (напр. 'prod')")
+    parser.add_argument("--backfill", action="store_true", help="Продолжить дозагрузку с самого старого сохранённого курсора")
     parser.add_argument("--dry-run", action="store_true", help="Не писать в БД, только показать, что было бы синхронизировано")
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser.parse_args(argv)
@@ -47,14 +49,17 @@ def main(argv=None) -> int:
     )
 
     try:
-        job = SyncJobConfig.load_file(args.config)
+        job = dataclasses.replace(SyncJobConfig.load_file(args.config), backfill=args.backfill)
         lazgram_config = LazgramConfig.load(
             cli_overrides={"node_bin": args.node_bin, "mcp_script": args.mcp_script, "account": args.account}
         )
         summary = asyncio.run(run_sync(job, lazgram_config, dry_run=args.dry_run))
-    except (ValueError, FileNotFoundError) as e:
+    except (ValueError, FileNotFoundError, RuntimeError) as e:
         print(f"Ошибка конфигурации: {e}", file=sys.stderr)
         return 1
+    except Exception as exc:
+        print(f"Сбой синка: {type(exc).__name__}", file=sys.stderr)
+        return 2
 
     print(render_summary(summary))
     return 0 if not any(r.error for r in summary.results) else 2

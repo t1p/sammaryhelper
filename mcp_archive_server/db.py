@@ -23,6 +23,7 @@ import asyncpg
 from lazgram_sync.config import LazgramConfig, require_allowed_chat
 from lazgram_sync.lazgram_client import LazgramClient, LazgramError
 from lazgram_sync.mapping import build_tg_map_message
+from lazgram_sync.history import read_history
 from utils.cache_flags import parse_lazgram_cache_enabled
 
 DEFAULT_DB_ENV_FILE = Path.home() / ".config" / "tg-archive" / "db.env"
@@ -340,7 +341,7 @@ class ArchiveDB:
         if cached_at is not None and cached_at.tzinfo is None:
             cached_at = cached_at.replace(tzinfo=datetime.timezone.utc)
         age = max(0, (now - cached_at).total_seconds()) if cached_at else None
-        stale = age is None or age >= self.config.cache_ttl_seconds
+        stale = source != "live" and (age is None or age >= self.config.cache_ttl_seconds)
         result = {"source": source, "cached_at": cached_at.isoformat() if cached_at else None,
                   "age_seconds": age, "ttl_seconds": self.config.cache_ttl_seconds,
                   "stale": stale, "confidence": "low" if stale else "high"}
@@ -368,15 +369,27 @@ class ArchiveDB:
         return {"has_cached": bool(rows), "messages": [dict(r) for r in rows],
                 "cached_at": min(timestamps) if timestamps else None}
 
+    async def get_sync_state(self, chat_id, account_id=None):
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow("""
+                SELECT s.* FROM tg_map.chat_sync_state s
+                JOIN tg_map.account a USING (account_key)
+                WHERE s.chat_id=$1 AND (($2::text IS NOT NULL AND a.archive_account_id=$2)
+                  OR ($2::text IS NULL AND s.account_key=$3))
+            """, chat_id, account_id, os.environ.get("TG_ARCHIVE_CACHE_ACCOUNT_KEY", "igor"))
+        return dict(row) if row else {}
+
     async def get_recent_messages(self, dialog_id: int, account_id: Optional[str] = None,
                                   limit: int = 20) -> dict[str, Any]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
             raise ValueError("limit должен быть целым числом от 1 до 1000")
         cached = await self.get_cached_messages(dialog_id, limit, account_id)
         freshness = self.freshness(cached.get("cached_at"))
-        if cached["has_cached"] and not freshness["stale"]:
+        state = await self.get_sync_state(dialog_id, account_id) if cached["has_cached"] and len(cached["messages"]) < limit else {}
+        incomplete = len(cached["messages"]) < limit and not state.get("is_complete", False)
+        if cached["has_cached"] and not freshness["stale"] and not incomplete:
             return {"coverage": "cached", "source": "cache", "messages": cached["messages"],
-                    "cached_at": cached["cached_at"], "_freshness": freshness}
+                    "cached_at": cached["cached_at"], "_freshness": freshness, "sync_state": state}
 
         error = None
         if self.config.lazgram_cache_enabled:
@@ -386,7 +399,8 @@ class ArchiveDB:
             error = live.get("error") if live else "LazGram недоступен"
         if cached["has_cached"]:
             return {"coverage": "cached", "source": "cache", "messages": cached["messages"],
-                    "cached_at": cached.get("cached_at"), "stale": True, "reason": error,
+                    "cached_at": cached.get("cached_at"), "stale": freshness["stale"], "incomplete": incomplete,
+                    "sync_state": state, "reason": error,
                     "_freshness": self.freshness(cached.get("cached_at"), reason=error)}
 
         async with self.pool.acquire() as conn:
@@ -548,7 +562,7 @@ class ArchiveDB:
             written = True
             write_error = None
             try:
-                await self._write_to_cache(messages)
+                await self._write_to_cache(messages, state=data, chat_id=chat_id, account_key=account_key)
             except Exception as exc:
                 written = False
                 write_error = type(exc).__name__
@@ -556,7 +570,7 @@ class ArchiveDB:
             now = datetime.datetime.now(datetime.timezone.utc)
             result = {"coverage": "cached" if messages else "none", "source": "live",
                       "cached_at": now if written and messages else None,
-                      "cache_written": written,
+                      "cache_written": written, "sync_state": {k: data.get(k) for k in ("complete", "limit_reason", "cursor", "pages")},
                       "messages": [{"id": m["message_id"], "sender_id": m["sender_id"],
                                     "sender_name": str(m["sender_id"]), "text": m["text"],
                                     "date": m["sent_at"]} for m in messages],
@@ -585,14 +599,14 @@ class ArchiveDB:
         жизненный цикл клиента (subprocess start + handshake + tools/call),
         а не только сам вызов tools/call."""
         async with LazgramClient(lazgram_config) as client:
-            return await client.history(chat_id=chat_id, limit=limit)
+            return await read_history(client, chat_id, limit=limit, max_pages=100)
 
-    async def _write_to_cache(self, messages: list[dict[str, Any]]) -> None:
+    async def _write_to_cache(self, messages: list[dict[str, Any]], *, state=None, chat_id=None, account_key="igor") -> None:
         """Пишет сообщения в tg_map.message_cache. Используется отдельное соединение (не пул).
 
         Параметры подготовлены функцией build_tg_map_message и готовы к прямой вставке.
         """
-        if not messages:
+        if not messages and state is None:
             return
 
         # Создаём отдельное соединение для записи (не из пула)
@@ -604,6 +618,7 @@ class ArchiveDB:
                 database=self.config.database,
                 user="tg_map_rw",  # Роль с правами на запись
                 password=self._get_write_password(),
+                passfile=os.environ.get("PGPASSFILE"),
                 timeout=30,
             )
 
@@ -625,6 +640,12 @@ class ArchiveDB:
             """
 
             async with conn.transaction():
+                if state is not None:
+                    await conn.execute("""
+                        INSERT INTO tg_map.chat(account_key,chat_id,source,is_live)
+                        VALUES($1,$2,'lazgram',true)
+                        ON CONFLICT(account_key,chat_id) DO UPDATE SET is_live=true
+                    """, account_key,chat_id)
                 for msg in messages:
                     await conn.execute(
                     insert_sql,
@@ -637,39 +658,40 @@ class ArchiveDB:
                     msg["raw_json"],
                 )
 
+                if state is not None:
+                    await conn.execute("""
+                        INSERT INTO tg_map.chat_sync_state
+                          (account_key,chat_id,last_message_id,oldest_message_id,resume_from_message_id,
+                           is_complete,hit_limit,limit_reason,synced_at,last_error,history_complete,sync_head_id)
+                        SELECT $1,$2,max(message_id),min(message_id),$3,$4,$5,$6,now(),NULL,$4,
+                          CASE WHEN $4 THEN max(message_id) END
+                        FROM tg_map.message_cache WHERE account_key=$1 AND chat_id=$2
+                        ON CONFLICT (account_key,chat_id) DO UPDATE SET
+                          last_message_id=EXCLUDED.last_message_id,
+                          oldest_message_id=EXCLUDED.oldest_message_id,
+                          resume_from_message_id=COALESCE(tg_map.chat_sync_state.resume_from_message_id,EXCLUDED.resume_from_message_id),
+                          history_complete=tg_map.chat_sync_state.history_complete OR EXCLUDED.history_complete,
+                          sync_head_id=CASE WHEN EXCLUDED.is_complete THEN GREATEST(tg_map.chat_sync_state.sync_head_id,EXCLUDED.sync_head_id)
+                            ELSE tg_map.chat_sync_state.sync_head_id END,
+                          is_complete=EXCLUDED.is_complete OR (tg_map.chat_sync_state.is_complete
+                            AND EXCLUDED.last_message_id <= tg_map.chat_sync_state.sync_head_id),
+                          hit_limit=CASE WHEN EXCLUDED.is_complete THEN false
+                            WHEN tg_map.chat_sync_state.backfill_started THEN tg_map.chat_sync_state.hit_limit ELSE EXCLUDED.hit_limit END,
+                          limit_reason=CASE WHEN EXCLUDED.is_complete THEN NULL
+                            WHEN tg_map.chat_sync_state.backfill_started THEN tg_map.chat_sync_state.limit_reason ELSE EXCLUDED.limit_reason END,
+                          synced_at=now(),last_error=NULL
+                    """, account_key,chat_id,state.get("cursor"),state.get("complete",False),
+                        state.get("limit_reason") in {"max_pages","no_progress"}, state.get("limit_reason"))
+
             logger.info(f"Написано {len(messages)} сообщений в tg_map.message_cache")
 
         finally:
             if conn is not None:
                 await conn.close()
 
-    def _get_write_password(self) -> str:
-        """Получает пароль для роли tg_map_rw из ~/.pgpass или окружения."""
-        # Сначала проверяем переменную окружения
-        if "TG_MAP_RW_PASSWORD" in os.environ:
-            return os.environ["TG_MAP_RW_PASSWORD"]
-
-        # Затем ~/.pgpass (формат: 127.0.0.1:5432:telegram_summarizer:tg_map_rw:PASSWORD)
-        pgpass = Path.home() / ".pgpass"
-        if pgpass.exists():
-            try:
-                for line in pgpass.read_text().splitlines():
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    parts = line.split(":")
-                    if len(parts) == 5:
-                        host, port, db, user, password = parts
-                        if (host == self.config.host and
-                            int(port) == self.config.port and
-                            db == self.config.database and
-                            user == "tg_map_rw"):
-                            return password
-            except Exception as e:
-                logger.warning(f"Ошибка при чтении ~/.pgpass: {e}")
-
-        # По умолчанию пустой пароль (pg_hba trust на localhost)
-        return ""
+    def _get_write_password(self) -> Optional[str]:
+        # Native asyncpg handles PGPASSFILE, wildcard entries and escaped colons.
+        return os.environ.get("TG_MAP_RW_PASSWORD")
 
     async def get_stats(self) -> dict[str, Any]:
         async with self.pool.acquire() as conn:
