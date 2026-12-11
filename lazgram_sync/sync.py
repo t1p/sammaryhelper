@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import dataclasses
+import asyncio
 import datetime
 import logging
 import os
@@ -383,9 +384,16 @@ async def _run_cache_sync(job, config=None, dry_run=False, extra_env=None):
             if not locked:
                 raise RuntimeError("Другой sync этого аккаунта уже работает")
             started_at = datetime.datetime.now(datetime.timezone.utc)
+            run_id = None
+            active_chat = None
+            status, error = "failed", None
             try:
+                if not dry_run:
+                    run_id = await lock.fetchval("""INSERT INTO tg_map.sync_run(source,started_at,status)
+                        VALUES('lazgram_sync',$1,'running') RETURNING id""",started_at)
                 async with LazgramClient(config,extra_env=extra_env) as client:
                     for target in job.chats:
+                        active_chat = target.chat_id
                         result=ChatSyncResult(target.chat_id,target.label())
                         summary.results.append(result)
                         try:
@@ -424,6 +432,7 @@ async def _run_cache_sync(job, config=None, dry_run=False, extra_env=None):
                                 await _save_sync_state(pool,job.account_key,result.chat_id,data["cursor"],
                                     complete=data["complete"],reason=data["limit_reason"],backfill=backfilling,head=head,boundary=boundary)
                             logger.info("chat_sync chat_id=%s rows=%s pages=%s reason=%s",result.chat_id,result.messages_fetched,result.pages_fetched,data["limit_reason"])
+                            active_chat = None
                         except Exception as exc:
                             result.error=str(exc)
                             logger.warning("chat_sync_failed chat_id=%s error_type=%s",target.chat_id,type(exc).__name__)
@@ -432,14 +441,25 @@ async def _run_cache_sync(job, config=None, dry_run=False, extra_env=None):
                                     VALUES($1,$2,$3) ON CONFLICT(account_key,chat_id)
                                     DO UPDATE SET last_error=EXCLUDED.last_error""",job.account_key,result.chat_id,type(exc).__name__)
                             break
-                if not dry_run:
-                    failed=any(r.error for r in summary.results)
-                    await lock.execute("""INSERT INTO tg_map.sync_run(source,started_at,finished_at,rows_seen,rows_written,status,error)
-                        VALUES('lazgram_sync',$4,now(),$1,$5,$2,$3)""",summary.total_messages,
-                        "partial" if failed else "success","Ошибка одного или нескольких чатов" if failed else None,
-                        started_at,sum(r.messages_written for r in summary.results))
+                failed=any(r.error for r in summary.results)
+                status = "partial" if failed else "success"
+                error = "Ошибка одного или нескольких чатов" if failed else None
+            except BaseException as exc:
+                status = "interrupted" if isinstance(exc,(asyncio.CancelledError,KeyboardInterrupt)) else "failed"
+                error = type(exc).__name__
+                raise
             finally:
-                await lock.execute("SELECT pg_advisory_unlock(hashtext($1))","tg-archive:"+job.account_key)
+                try:
+                    if run_id is not None:
+                        if status == "interrupted" and active_chat is not None:
+                            await lock.execute("""INSERT INTO tg_map.chat_sync_state(account_key,chat_id,last_error)
+                                VALUES($1,$2,$3) ON CONFLICT(account_key,chat_id)
+                                DO UPDATE SET last_error=EXCLUDED.last_error""",job.account_key,active_chat,error)
+                        await lock.execute("""UPDATE tg_map.sync_run SET finished_at=now(),rows_seen=$2,
+                            rows_written=$3,status=$4,error=$5 WHERE id=$1""",run_id,summary.total_messages,
+                            sum(r.messages_written for r in summary.results),status,error)
+                finally:
+                    await lock.execute("SELECT pg_advisory_unlock(hashtext($1))","tg-archive:"+job.account_key)
     finally:
         await pool.close()
     return summary
