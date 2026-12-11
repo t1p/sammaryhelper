@@ -18,6 +18,16 @@ def configured_allowlist(tmp_path, monkeypatch):
     monkeypatch.setenv("TG_ARCHIVE_CHATS_FILE",str(path))
 
 
+def _mapped_db(config):
+    db=ArchiveDB(config)
+    conn=AsyncMock()
+    conn.fetchrow.return_value={"account_key":"igor","archive_account_id":"79253010707","lazgram_account":"prod"}
+    db.pool=MagicMock()
+    db.pool.acquire.return_value.__aenter__=AsyncMock(return_value=conn)
+    db.pool.acquire.return_value.__aexit__=AsyncMock()
+    return db
+
+
 def test_parse_lazgram_cache_enabled_true_variants():
     assert parse_lazgram_cache_enabled("true") is True
     assert parse_lazgram_cache_enabled("True") is True
@@ -62,7 +72,7 @@ def test_archive_config_from_bool():
 async def test_get_cached_messages_returns_rows_when_enabled():
     """Проверить, что get_cached_messages возвращает строки из кэша."""
     config = ArchiveConfig(lazgram_cache_enabled=True)
-    db = ArchiveDB(config=config)
+    db = _mapped_db(config)
 
     # Mock pool.acquire() контекст
     mock_conn = AsyncMock()
@@ -88,7 +98,7 @@ async def test_get_cached_messages_returns_rows_when_enabled():
 async def test_get_cached_messages_disabled():
     """Проверить, что get_cached_messages возвращает пусто при cache_enabled=false."""
     config = ArchiveConfig(lazgram_cache_enabled=False)
-    db = ArchiveDB(config=config)
+    db = _mapped_db(config)
 
     result = await db.get_cached_messages(chat_id=100, limit=20)
     assert result["has_cached"] is False
@@ -99,7 +109,7 @@ async def test_get_cached_messages_disabled():
 async def test_get_recent_messages_cache_hit():
     """Проверить, что get_recent_messages возвращает coverage='cached' при наличии кэша."""
     config = ArchiveConfig(lazgram_cache_enabled=True)
-    db = ArchiveDB(config=config)
+    db = _mapped_db(config)
 
     # Mock cache hit
     mock_conn = AsyncMock()
@@ -130,7 +140,7 @@ async def test_get_recent_messages_cache_hit():
 async def test_get_recent_messages_fallback_to_archive():
     """Проверить, что get_recent_messages падает на public.messages когда кэш пуст."""
     config = ArchiveConfig(lazgram_cache_enabled=True)
-    db = ArchiveDB(config=config)
+    db = _mapped_db(config)
 
     # Mock: кэш пуст, но архив есть
     mock_conn = AsyncMock()
@@ -159,7 +169,7 @@ async def test_get_recent_messages_fallback_to_archive():
 async def test_get_recent_messages_flag_false_only_public():
     """Проверить, что при cache_enabled=false используется только public.messages."""
     config = ArchiveConfig(lazgram_cache_enabled=False)
-    db = ArchiveDB(config=config)
+    db = _mapped_db(config)
 
     mock_conn = AsyncMock()
     archive_result = [
@@ -186,7 +196,7 @@ async def test_get_recent_messages_flag_false_only_public():
 async def test_get_recent_messages_with_source_field():
     """Проверить, что ответ содержит поле source."""
     config = ArchiveConfig(lazgram_cache_enabled=True)
-    db = ArchiveDB(config=config)
+    db = _mapped_db(config)
 
     mock_conn = AsyncMock()
     cached_msg = {
@@ -215,7 +225,7 @@ async def test_get_recent_messages_with_source_field():
 async def test_get_recent_messages_archive_with_source():
     """Проверить source='archive' для данных из public.messages."""
     config = ArchiveConfig(lazgram_cache_enabled=True)
-    db = ArchiveDB(config=config)
+    db = _mapped_db(config)
 
     mock_conn = AsyncMock()
     # Кэш пуст
@@ -241,7 +251,7 @@ async def test_get_recent_messages_archive_with_source():
 async def test_try_lazgram_fallback_success(monkeypatch):
     """Проверить успешный вызов LazGram fallback и кэширование."""
     config = ArchiveConfig(lazgram_cache_enabled=True)
-    db = ArchiveDB(config=config)
+    db = _mapped_db(config)
 
     # Mock LazgramClient
     mock_client = AsyncMock()
@@ -301,7 +311,7 @@ async def test_try_lazgram_fallback_success(monkeypatch):
 async def test_try_lazgram_fallback_unavailable(monkeypatch):
     """Проверить graceful handling при недоступности LazGram."""
     config = ArchiveConfig(lazgram_cache_enabled=True)
-    db = ArchiveDB(config=config)
+    db = _mapped_db(config)
 
     # Mock LazgramClient с ошибкой
     from mcp_archive_server.db import LazgramError
@@ -333,7 +343,7 @@ async def test_try_lazgram_fallback_unavailable(monkeypatch):
 async def test_try_lazgram_fallback_empty_response(monkeypatch):
     """Проверить handling пустого ответа от LazGram."""
     config = ArchiveConfig(lazgram_cache_enabled=True)
-    db = ArchiveDB(config=config)
+    db = _mapped_db(config)
 
     # Mock LazgramClient
     mock_client = AsyncMock()
@@ -372,7 +382,7 @@ async def test_try_lazgram_fallback_timeout(monkeypatch):
     запрос агента — должен вернуть None по таймауту (graceful MISS), а не
     висеть бесконечно."""
     config = ArchiveConfig(lazgram_cache_enabled=True)
-    db = ArchiveDB(config=config)
+    db = _mapped_db(config)
 
     async def hanging_fetch(lazgram_config, chat_id, limit):
         await asyncio.sleep(10)  # дольше таймаута теста
@@ -398,7 +408,7 @@ async def test_write_to_cache_on_conflict_updates_existing_row():
     молча игнорировать изменения — так же, как это делает batch-синк
     (lazgram_sync/sync.py)."""
     config = ArchiveConfig(lazgram_cache_enabled=True)
-    db = ArchiveDB(config=config)
+    db = _mapped_db(config)
     db._get_write_password = MagicMock(return_value="")
 
     mock_conn = AsyncMock()
@@ -432,7 +442,7 @@ async def test_try_lazgram_fallback_uses_profile_not_cache_key(monkeypatch):
     """Регресс: LazGram-профиль (сокет lazgram/<profile>.sock, по умолчанию prod)
     не должен браться из LAZGRAM_SYNC_ACCOUNT — это ключ строк кэша (igor)."""
     config = ArchiveConfig(lazgram_cache_enabled=True)
-    db = ArchiveDB(config=config)
+    db = _mapped_db(config)
 
     seen = {}
 
@@ -454,8 +464,9 @@ async def test_try_lazgram_fallback_uses_profile_not_cache_key(monkeypatch):
     assert seen["overrides"] == {"account": "prod"}
 
     monkeypatch.setenv("LAZGRAM_PROFILE", "test")
-    await db._try_lazgram_fallback(chat_id=100, limit=3)
-    assert seen["overrides"] == {"account": "test"}
+    result = await db._try_lazgram_fallback(chat_id=100, limit=3)
+    assert result["error"] == "profile_mapping_mismatch"
+    assert seen["overrides"] == {"account": "prod"}
 
 
 @pytest.mark.asyncio
@@ -526,3 +537,15 @@ async def test_stale_resolve_never_calls_live():
     assert row["_freshness"]["reason"]=="metadata_refresh_unavailable"
     assert row["_freshness"]["source"]!="live"
     db._try_lazgram_fallback.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_default_account_profile_mismatch_never_reads_or_writes(monkeypatch):
+    db=_mapped_db(ArchiveConfig())
+    fetch=AsyncMock();write=AsyncMock();load=MagicMock()
+    monkeypatch.setattr(db,"_fetch_lazgram_history",fetch)
+    monkeypatch.setattr(db,"_write_to_cache",write)
+    monkeypatch.setattr("mcp_archive_server.db.LazgramConfig.load",load)
+    monkeypatch.setenv("LAZGRAM_PROFILE","test")
+    assert (await db._try_lazgram_fallback(100))["error"]=="profile_mapping_mismatch"
+    fetch.assert_not_called();write.assert_not_called();load.assert_not_called()

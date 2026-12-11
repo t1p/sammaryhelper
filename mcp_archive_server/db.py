@@ -523,16 +523,19 @@ class ArchiveDB:
         try:
             account_key = os.environ.get("TG_ARCHIVE_CACHE_ACCOUNT_KEY", "igor")
             require_allowed_chat(chat_id, account_id, account_key if account_id is None else None)
-            profile = os.environ.get("LAZGRAM_PROFILE", "prod")
-            if account_id is not None:
-                async with self.pool.acquire() as conn:
-                    account = await conn.fetchrow("""
-                        SELECT account_key, lazgram_account FROM tg_map.account
-                        WHERE archive_account_id = $1
-                    """, account_id)
-                if not account or not account["lazgram_account"]:
-                    return {"error": "Для аккаунта нет маппинга LazGram"}
-                account_key, profile = account["account_key"], account["lazgram_account"]
+            async with self.pool.acquire() as conn:
+                account = await conn.fetchrow("""
+                    SELECT account_key, archive_account_id, lazgram_account FROM tg_map.account
+                    WHERE ($1::text IS NOT NULL AND archive_account_id=$1)
+                       OR ($1::text IS NULL AND account_key=$2)
+                """, account_id, account_key)
+            if not account or not account["lazgram_account"]:
+                return {"error": "account_mapping_missing"}
+            account_key, profile = account["account_key"], account["lazgram_account"]
+            require_allowed_chat(chat_id, account["archive_account_id"], account_key)
+            configured_profile = os.environ.get("LAZGRAM_PROFILE")
+            if configured_profile is not None and configured_profile != profile:
+                return {"error": "profile_mapping_mismatch"}
             config = LazgramConfig.load(cli_overrides={"account": profile})
             config.validate()
             timeout = float(os.environ.get("LAZGRAM_FALLBACK_TIMEOUT_S", "15"))
