@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
+import math
 import importlib.util
 import logging
 import os
@@ -109,6 +111,11 @@ class ArchiveConfig:
     password: str = ""
     accounts: dict[str, str] = None  # type: ignore[assignment]
     lazgram_cache_enabled: bool = True
+    cache_ttl_seconds: float = 3600
+
+    def __post_init__(self):
+        if not math.isfinite(self.cache_ttl_seconds) or self.cache_ttl_seconds < 0:
+            raise ValueError("TG_ARCHIVE_CACHE_TTL_SECONDS должен быть конечным числом >= 0")
 
     @classmethod
     def load(cls) -> "ArchiveConfig":
@@ -168,6 +175,7 @@ class ArchiveConfig:
             password=password,
             accounts=parse_accounts(os.environ.get("TG_ARCHIVE_ACCOUNTS")),
             lazgram_cache_enabled=lazgram_cache_enabled,
+            cache_ttl_seconds=float(os.environ.get("TG_ARCHIVE_CACHE_TTL_SECONDS", "3600")),
         )
 
 
@@ -327,108 +335,73 @@ class ArchiveDB:
             row = await conn.fetchrow(sql, *params)
         return dict(row) if row else {"messages_count": 0, "oldest": None, "newest": None}
 
-    async def get_cached_messages(
-        self,
-        chat_id: int,
-        limit: int = 20,
-    ) -> dict[str, Any]:
-        """Получить закешированные сообщения из tg_map.message_cache.
+    def freshness(self, cached_at, source="cache", reason=None):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if cached_at is not None and cached_at.tzinfo is None:
+            cached_at = cached_at.replace(tzinfo=datetime.timezone.utc)
+        age = max(0, (now - cached_at).total_seconds()) if cached_at else None
+        stale = age is None or age >= self.config.cache_ttl_seconds
+        result = {"source": source, "cached_at": cached_at.isoformat() if cached_at else None,
+                  "age_seconds": age, "ttl_seconds": self.config.cache_ttl_seconds,
+                  "stale": stale, "confidence": "low" if stale else "high"}
+        if reason:
+            result["reason"] = reason
+        return result
 
-        Возвращает {"has_cached": bool, "messages": [...], "cached_at": ...}
-        или пустой список, если кэша нет."""
+    async def get_cached_messages(self, chat_id: int, limit: int = 20,
+                                  account_id: Optional[str] = None) -> dict[str, Any]:
         if not self.config.lazgram_cache_enabled:
             return {"has_cached": False, "messages": []}
-
-        sql = """
-            SELECT
-                message_id, chat_id, sender_id, text, sent_at, raw_json, cached_at
-            FROM tg_map.message_cache
-            WHERE chat_id = $1
-            ORDER BY sent_at DESC
-            LIMIT $2
-        """
         async with self.pool.acquire() as conn:
-            rows = await conn.fetch(sql, chat_id, limit)
+            rows = await conn.fetch("""
+                SELECT m.message_id, m.chat_id, m.sender_id, m.text, m.sent_at,
+                       m.raw_json, m.cached_at
+                FROM tg_map.message_cache m
+                JOIN tg_map.account a ON a.account_key = m.account_key
+                WHERE m.chat_id = $1
+                  AND (($3::text IS NOT NULL AND a.archive_account_id = $3)
+                    OR ($3::text IS NULL AND m.account_key = $4))
+                ORDER BY m.sent_at DESC, m.message_id DESC LIMIT $2
+            """, chat_id, limit, account_id,
+                os.environ.get("TG_ARCHIVE_CACHE_ACCOUNT_KEY", "igor"))
+        timestamps = [r["cached_at"] for r in rows if r.get("cached_at")]
+        return {"has_cached": bool(rows), "messages": [dict(r) for r in rows],
+                "cached_at": min(timestamps) if timestamps else None}
 
-        if rows:
-            # Берём cached_at из первого сообщения (все из одного батча)
-            cached_at = rows[0]["cached_at"] if rows else None
-            return {
-                "has_cached": True,
-                "messages": [dict(r) for r in rows],
-                "cached_at": cached_at,
-            }
-        return {"has_cached": False, "messages": []}
+    async def get_recent_messages(self, dialog_id: int, account_id: Optional[str] = None,
+                                  limit: int = 20) -> dict[str, Any]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValueError("limit должен быть целым числом от 1 до 1000")
+        cached = await self.get_cached_messages(dialog_id, limit, account_id)
+        freshness = self.freshness(cached.get("cached_at"))
+        if cached["has_cached"] and not freshness["stale"]:
+            return {"coverage": "cached", "source": "cache", "messages": cached["messages"],
+                    "cached_at": cached["cached_at"], "_freshness": freshness}
 
-    async def get_recent_messages(
-        self,
-        dialog_id: int,
-        account_id: Optional[str] = None,
-        limit: int = 20,
-    ) -> dict[str, Any]:
-        # LEVEL 1: Попытка получить из кэша LazGram (если включен)
+        error = None
         if self.config.lazgram_cache_enabled:
-            cached_result = await self.get_cached_messages(dialog_id, limit)
-            if cached_result["has_cached"]:
-                # Есть в кэше LazGram — возвращаем сразу
-                return {
-                    "coverage": "cached",
-                    "source": "cache",
-                    "messages": cached_result["messages"],
-                    "cached_at": cached_result.get("cached_at"),
-                }
+            live = await self._try_lazgram_fallback(dialog_id, limit, account_id=account_id)
+            if live is not None and not live.get("error"):
+                return live
+            error = live.get("error") if live else "LazGram недоступен"
+        if cached["has_cached"]:
+            return {"coverage": "cached", "source": "cache", "messages": cached["messages"],
+                    "cached_at": cached.get("cached_at"), "stale": True, "reason": error,
+                    "_freshness": self.freshness(cached.get("cached_at"), reason=error)}
 
-        # LEVEL 2: Кэш отключен или в кэше нет данных — берём из архива (public.messages)
-        conditions = ["dialog_id = $1"]
-        params: list[Any] = [dialog_id]
-        if account_id:
-            params.append(account_id)
-            conditions.append(f"account_id = ${len(params)}")
-        params.append(limit)
-        sql = f"""
-            SELECT id, sender_id, sender_name, text, date
-            FROM messages
-            WHERE {' AND '.join(conditions)}
-            ORDER BY date DESC
-            LIMIT ${len(params)}
-        """
         async with self.pool.acquire() as conn:
-            rows = await conn.fetch(sql, *params)
-
-        if rows:
-            result = {
-                "coverage": "archive",
-                "source": "archive",
-                "messages": [dict(r) for r in rows]
-            }
-            # Если кэш включен, но данные из архива, отправляем подсказку
-            if self.config.lazgram_cache_enabled:
-                result["hint"] = "не закэшировано; данные из архива, может быть неактуально"
-            return result
-
-        # LEVEL 3: Пустой архив и кэш включен — пробуем LazGram
-        if self.config.lazgram_cache_enabled:
-            lazgram_result = await self._try_lazgram_fallback(dialog_id, limit)
-            if lazgram_result is not None:
-                return lazgram_result
-
-        # Пустой список неоднозначен: чат мог просто не иметь сообщений в
-        # выборке, либо для него вообще не выкачивались сообщения (130 из
-        # 2010 диалогов имеют покрытие). Различаем явно.
-        exists_sql = f"SELECT EXISTS (SELECT 1 FROM messages WHERE {' AND '.join(conditions)})"
-        async with self.pool.acquire() as conn:
-            has_any = await conn.fetchval(
-                exists_sql,
-                *([dialog_id, account_id] if account_id else [dialog_id]),
-            )
-        if has_any:
-            return {"coverage": "archive", "source": "archive", "messages": []}
-        return {
-            "coverage": "none",
-            "source": "lazgram_unavailable",
-            "messages": [],
-            "hint": "чат есть в архиве, но его сообщения не выкачивались; бери историю через lazgram_history",
-        }
+            rows = await conn.fetch("""
+                SELECT id, sender_id, sender_name, text, date FROM public.messages
+                WHERE dialog_id = $1 AND ($2::text IS NULL OR account_id = $2)
+                ORDER BY date DESC, id DESC LIMIT $3
+            """, dialog_id, account_id, limit)
+        result = {"coverage": "archive" if rows else "none", "source": "archive",
+                  "messages": [dict(r) for r in rows],
+                  "hint": "Архивный снапшот; свежесть сообщений не подтверждена",
+                  "_freshness": self.freshness(None, "archive", error)}
+        if error:
+            result["reason"] = error
+        return result
 
     async def resolve_chat(
         self,
@@ -504,9 +477,11 @@ class ArchiveDB:
             )
             return self._chat_candidates(rows, "title_ilike")
 
-    @staticmethod
-    def _chat_candidates(rows: list[Any], match_kind: str) -> list[dict[str, Any]]:
-        candidates = [{**dict(r), "match_kind": match_kind} for r in rows]
+    def _chat_candidates(self, rows: list[Any], match_kind: str) -> list[dict[str, Any]]:
+        candidates = [{**dict(r), "match_kind": match_kind,
+                       "_freshness": self.freshness(r.get("last_seen"), "cache"),
+                       "title_confidence": "low" if not r.get("title_live") else "cached"}
+                      for r in rows]
         if len(candidates) == 1:
             candidates[0]["unambiguous"] = True
         return candidates
@@ -540,97 +515,56 @@ class ArchiveDB:
             rows = await conn.fetch(sql, *params)
         return [dict(r) for r in rows]
 
-    async def _try_lazgram_fallback(
-        self,
-        chat_id: int,
-        limit: int = 20,
-    ) -> Optional[dict[str, Any]]:
-        """LEVEL 3: Попробовать получить сообщения из LazGram и закешировать их.
-
-        Возвращает полный результат (coverage, source, messages) если успешно,
-        иначе None (попадём на обработку "нет данных").
-        """
+    async def _try_lazgram_fallback(self, chat_id: int, limit: int = 20,
+                                     account_id: Optional[str] = None) -> dict[str, Any]:
         try:
-            # Два разных понятия, не смешивать:
-            # - профиль LazGram (сокет lazgram/<profile>.sock) — живой аккаунт,
-            #   по умолчанию "prod" (LAZGRAM_PROFILE);
-            # - account_key — ключ строк в tg_map.message_cache, из
-            #   LAZGRAM_SYNC_ACCOUNT (default "igor"), как в batch-синке.
-            lazgram_config = LazgramConfig.load(
-                cli_overrides={"account": os.environ.get("LAZGRAM_PROFILE", "prod")}
-            )
-            lazgram_config.validate()
-            account_key = os.environ.get("LAZGRAM_SYNC_ACCOUNT", "igor")
-
-            # Вызываем LazGram для получения истории. Таймаут на весь блок
-            # (старт subprocess + handshake + tools/call), а не только на
-            # history(): если lazgram-mcp.mjs не отвечает (напр. зависший
-            # процесс), stdio-клиент может ждать бесконечно — не должны
-            # блокировать запрос агента (требование: graceful MISS).
-            timeout_s = float(os.environ.get("LAZGRAM_FALLBACK_TIMEOUT_S", "15"))
+            account_key = os.environ.get("TG_ARCHIVE_CACHE_ACCOUNT_KEY", "igor")
+            profile = os.environ.get("LAZGRAM_PROFILE", "prod")
+            if account_id is not None:
+                async with self.pool.acquire() as conn:
+                    account = await conn.fetchrow("""
+                        SELECT account_key, lazgram_account FROM tg_map.account
+                        WHERE archive_account_id = $1
+                    """, account_id)
+                if not account or not account["lazgram_account"]:
+                    return {"error": "Для аккаунта нет маппинга LazGram"}
+                account_key, profile = account["account_key"], account["lazgram_account"]
+            config = LazgramConfig.load(cli_overrides={"account": profile})
+            config.validate()
+            timeout = float(os.environ.get("LAZGRAM_FALLBACK_TIMEOUT_S", "15"))
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError("LAZGRAM_FALLBACK_TIMEOUT_S должен быть > 0")
+            data = await asyncio.wait_for(self._fetch_lazgram_history(config, chat_id, limit), timeout)
+            if data.get("chatId", chat_id) != chat_id:
+                raise ValueError("LazGram вернул другой chatId")
+            messages = [build_tg_map_message(m, chat_id, account_key) for m in data.get("messages", [])][:limit]
+            written = True
+            write_error = None
             try:
-                history_data = await asyncio.wait_for(
-                    self._fetch_lazgram_history(lazgram_config, chat_id, limit),
-                    timeout=timeout_s,
-                )
-            except asyncio.TimeoutError:
-                logger.warning(
-                    f"LazGram fallback timed out after {timeout_s}s for chat_id={chat_id}"
-                )
-                return None
-
-            messages = history_data.get("messages", [])
-
-            if not messages:
-                # LazGram вернул пусто, но это не ошибка
-                return {
-                    "coverage": "none",
-                    "source": "lazgram_fallback",
-                    "messages": [],
-                    "hint": "LazGram вернул пустую историю для этого чата",
-                }
-
-            # Преобразуем сообщения в формат tg_map.message_cache и пишем в БД
-            mapped_messages = [
-                build_tg_map_message(msg, chat_id, account_key)
-                for msg in messages
-            ]
-
-            # Пишем в кэш (best-effort: ошибка записи не должна ломать ответ)
-            try:
-                await self._write_to_cache(mapped_messages)
-            except Exception as e:
-                logger.warning(
-                    f"Не удалось записать сообщения в кэш для chat_id={chat_id}: {e}. "
-                    "Всё равно возвращаю результат LazGram."
-                )
-
-            # Форматируем ответ, приводя к формату public.messages
-            response_messages = [
-                {
-                    "id": msg["message_id"],
-                    "sender_id": msg["sender_id"],
-                    "sender_name": str(msg["sender_id"]),
-                    "text": msg["text"],
-                    "date": msg["sent_at"],
-                }
-                for msg in mapped_messages
-            ]
-
-            return {
-                "coverage": "cached",  # успешно добавлено в кэш
-                "source": "lazgram_fallback",
-                "messages": response_messages,
-                "hint": "данные получены от LazGram и добавлены в кэш",
-            }
-
-        except LazgramError as e:
-            # LazGram недоступен или ошибка — логируем и возвращаем None
-            logger.warning(f"LazGram fallback failed for chat_id={chat_id}: {e}")
-            return None
-        except Exception as e:
-            logger.warning(f"Unexpected error in LazGram fallback for chat_id={chat_id}: {e}")
-            return None
+                await self._write_to_cache(messages)
+            except Exception as exc:
+                written = False
+                write_error = type(exc).__name__
+                logger.warning("cache_write_failed chat_id=%s error_type=%s", chat_id, write_error)
+            now = datetime.datetime.now(datetime.timezone.utc)
+            result = {"coverage": "cached" if messages else "none", "source": "live",
+                      "cached_at": now if written and messages else None,
+                      "cache_written": written,
+                      "messages": [{"id": m["message_id"], "sender_id": m["sender_id"],
+                                    "sender_name": str(m["sender_id"]), "text": m["text"],
+                                    "date": m["sent_at"]} for m in messages],
+                      "_freshness": self.freshness(now, "live")}
+            if write_error:
+                result["cache_write_error"] = write_error
+            return result
+        except asyncio.TimeoutError:
+            return {"error": "LazGram timeout"}
+        except LazgramError as exc:
+            # LazGram error is read-only protocol status; never log message bodies.
+            return {"error": str(exc)}
+        except Exception as exc:
+            logger.warning("live_read_failed chat_id=%s error_type=%s", chat_id, type(exc).__name__)
+            return {"error": type(exc).__name__}
 
     @staticmethod
     async def _fetch_lazgram_history(
@@ -677,11 +611,13 @@ class ArchiveDB:
                 SET text = EXCLUDED.text,
                     sender_id = EXCLUDED.sender_id,
                     raw_json = EXCLUDED.raw_json,
+                    sent_at = EXCLUDED.sent_at,
                     cached_at = now()
             """
 
-            for msg in messages:
-                await conn.execute(
+            async with conn.transaction():
+                for msg in messages:
+                    await conn.execute(
                     insert_sql,
                     msg["account_key"],
                     msg["chat_id"],

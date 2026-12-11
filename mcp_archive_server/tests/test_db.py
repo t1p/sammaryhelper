@@ -280,7 +280,7 @@ async def test_try_lazgram_fallback_success(monkeypatch):
     result = await db._try_lazgram_fallback(chat_id=100, limit=20)
 
     assert result is not None
-    assert result["source"] == "lazgram_fallback"
+    assert result["source"] == "live"
     assert result["coverage"] == "cached"
     assert len(result["messages"]) == 1
     assert result["messages"][0]["text"] == "Hello from LazGram"
@@ -318,7 +318,7 @@ async def test_try_lazgram_fallback_unavailable(monkeypatch):
     result = await db._try_lazgram_fallback(chat_id=100, limit=20)
 
     # Should return None gracefully, not raise
-    assert result is None
+    assert result["error"]
 
 
 @pytest.mark.asyncio
@@ -353,7 +353,7 @@ async def test_try_lazgram_fallback_empty_response(monkeypatch):
     result = await db._try_lazgram_fallback(chat_id=100, limit=20)
 
     assert result is not None
-    assert result["source"] == "lazgram_fallback"
+    assert result["source"] == "live"
     assert result["coverage"] == "none"
     assert result["messages"] == []
 
@@ -380,7 +380,7 @@ async def test_try_lazgram_fallback_timeout(monkeypatch):
 
     result = await asyncio.wait_for(db._try_lazgram_fallback(chat_id=100, limit=20), timeout=2)
 
-    assert result is None
+    assert result["error"]
 
 
 @pytest.mark.asyncio
@@ -395,6 +395,9 @@ async def test_write_to_cache_on_conflict_updates_existing_row():
 
     mock_conn = AsyncMock()
     mock_conn.execute = AsyncMock()
+    mock_conn.transaction = MagicMock()
+    mock_conn.transaction.return_value.__aenter__ = AsyncMock()
+    mock_conn.transaction.return_value.__aexit__ = AsyncMock()
     mock_conn.close = AsyncMock()
 
     with patch("mcp_archive_server.db.asyncpg.connect", AsyncMock(return_value=mock_conn)):
@@ -445,3 +448,38 @@ async def test_try_lazgram_fallback_uses_profile_not_cache_key(monkeypatch):
     monkeypatch.setenv("LAZGRAM_PROFILE", "test")
     await db._try_lazgram_fallback(chat_id=100, limit=3)
     assert seen["overrides"] == {"account": "test"}
+
+
+@pytest.mark.asyncio
+async def test_stale_cache_refresh_and_failure_keeps_cache():
+    db = ArchiveDB(ArchiveConfig(cache_ttl_seconds=60))
+    old = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)
+    db.get_cached_messages = AsyncMock(return_value={"has_cached": True, "cached_at": old, "messages": [{"id": 1}]})
+    db._try_lazgram_fallback = AsyncMock(return_value={"source": "live", "messages": [{"id": 2}]})
+    assert (await db.get_recent_messages(100))["source"] == "live"
+    db._try_lazgram_fallback.return_value = {"error": "LazGram timeout"}
+    result = await db.get_recent_messages(100)
+    assert result["messages"] == [{"id": 1}]
+    assert result["_freshness"]["stale"] is True
+    assert result["reason"] == "LazGram timeout"
+
+
+@pytest.mark.asyncio
+async def test_fresh_cache_does_not_call_live():
+    db = ArchiveDB(ArchiveConfig(cache_ttl_seconds=60))
+    now = datetime.datetime.now(datetime.timezone.utc)
+    db.get_cached_messages = AsyncMock(return_value={"has_cached": True, "cached_at": now, "messages": [{"id": 1}]})
+    db._try_lazgram_fallback = AsyncMock()
+    assert (await db.get_recent_messages(100))["source"] == "cache"
+    db._try_lazgram_fallback.assert_not_called()
+    with pytest.raises(ValueError):
+        await db.get_recent_messages(100, limit=-1)
+
+
+def test_cache_ttl_validation_and_resolver_freshness():
+    with pytest.raises(ValueError):
+        ArchiveConfig(cache_ttl_seconds=float("nan"))
+    db = ArchiveDB(ArchiveConfig(cache_ttl_seconds=60))
+    row = db._chat_candidates([{"chat_id": 1, "last_seen": None}], "id")[0]
+    assert row["_freshness"]["stale"] is True
+    assert row["_freshness"]["confidence"] == "low"
