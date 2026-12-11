@@ -9,6 +9,7 @@ FAIL=0
 section() { echo; echo "=== $1 ==="; }
 ok()   { echo "  OK: $1"; }
 bad()  { echo "  FAIL: $1"; FAIL=1; }
+warn() { echo "  WARN: $1"; }
 
 section "Роли"
 for role in tg_archive_ro tg_map_rw; do
@@ -63,6 +64,7 @@ VENV="$REPO_ROOT/.venv-archive-mcp/bin/python"
 if [ -x "$VENV" ]; then
   if TG_ARCHIVE_DB_HOST=localhost TG_ARCHIVE_DB_PORT=5432 TG_ARCHIVE_DB_NAME=telegram_summarizer \
      TG_ARCHIVE_DB_USER=tg_archive_ro TG_ARCHIVE_ACCOUNTS="prod:79253010707" PGPASSFILE=~/.pgpass \
+     LAZGRAM_CACHE_ENABLED=false \
      PYTHONPATH="$REPO_ROOT" timeout 30 "$VENV" -c "
 import asyncio, os, sys
 from mcp import ClientSession, StdioServerParameters
@@ -91,6 +93,70 @@ else
   bad ".venv-archive-mcp не найден (фаза C не выполнена)"
 fi
 
+section "Установленные units и конфиг таймера"
+if python3 - "$REPO_ROOT" <<'PYTIMER'
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+repo = Path(sys.argv[1])
+user_units = Path.home() / '.config/systemd/user'
+failed = False
+for unit in ('tg-archive-sync.service', 'tg-archive-sync.timer'):
+    installed = user_units / unit
+    try:
+        if installed.read_bytes() != (repo / 'systemd' / unit).read_bytes():
+            raise ValueError('установленный файл отличается от репозиторного')
+        props = subprocess.run(
+            ['systemctl', '--user', 'show', '-p', 'FragmentPath', '-p', 'DropInPaths', unit],
+            check=True, capture_output=True, text=True,
+        )
+        metadata = dict(line.split('=', 1) for line in props.stdout.splitlines() if '=' in line)
+        if metadata.get('FragmentPath') != str(installed):
+            raise ValueError('systemd использует другой основной файл')
+        drop_dir = user_units / f'{unit}.d'
+        drop_ins = set(drop_dir.glob('*.conf'))
+        drop_ins.update(Path(path) for path in metadata.get('DropInPaths', '').split())
+        for path in sorted(drop_ins):
+            if unit != 'tg-archive-sync.timer' or path != drop_dir / 'interval.conf':
+                raise ValueError(f'незадокументированный drop-in {path}')
+            lines = [line.strip() for line in path.read_text().splitlines()
+                     if line.strip() and not line.lstrip().startswith(('#', ';'))]
+            interval = re.fullmatch(
+                r'\[Timer\]\nOnActiveSec=\nOnUnitActiveSec=\nOnActiveSec=([1-9][0-9]*min)\nOnUnitActiveSec=\1',
+                '\n'.join(lines),
+            )
+            if interval is None:
+                raise ValueError('interval.conf должен сбрасывать и задавать оба одинаковых интервала')
+        print(f'{unit}: PASS')
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f'{unit}: FAIL ({error})')
+        failed = True
+
+try:
+    allowlist = json.loads((repo / 'lazgram_sync/chats.json').read_text())
+    job = json.loads((Path.home() / '.config/tg-archive/timer-chats.json').read_text())
+    if not isinstance(allowlist, dict) or not isinstance(job, dict):
+        raise ValueError('ожидались JSON-объекты')
+    ids = [chat['chat_id'] for chat in allowlist['chats']]
+    if len(ids) != 10 or any(type(chat_id) is not int for chat_id in ids) or len(set(ids)) != 10:
+        raise ValueError('в allowlist ожидаются 10 уникальных целочисленных ID')
+    if type(job.get('max_pages')) is not int or job != {**allowlist, 'max_pages': 1}:
+        raise ValueError('ожидается точная копия allowlist с max_pages=1')
+    print('timer-chats.json: PASS (10 ID, max_pages=1)')
+except (OSError, ValueError, KeyError, TypeError) as error:
+    print(f'timer-chats.json: FAIL ({error})')
+    failed = True
+raise SystemExit(int(failed))
+PYTIMER
+then
+  ok "установленные units и ограниченный allowlist совпадают"
+else
+  bad "установленные units или ограниченный allowlist расходятся"
+fi
+
 section "Записи в конфигах MCP-клиентов"
 if python3 - "$REPO_ROOT" <<'PYCLIENTS'
 import importlib.util
@@ -102,11 +168,17 @@ spec = importlib.util.spec_from_file_location('installer', Path(sys.argv[1]) / '
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 failed = False
+required_keys = (
+    'TG_ARCHIVE_CHATS_FILE', 'LAZGRAM_PROFILE', 'LAZGRAM_SYNC_ACCOUNT',
+    'LAZGRAM_SYNC_MCP_SCRIPT', 'TG_ARCHIVE_CACHE_ACCOUNT_KEY',
+    'TG_ARCHIVE_CACHE_TTL_SECONDS', 'LAZGRAM_SYNC_NODE_BIN', 'LAZGRAM_SYNC_TIMEOUT_MS',
+)
+required_clients = {'claude-desktop', 'claude-code', 'codex'}
 for name, candidates in m.TARGETS.items():
     paths = [p for p in candidates if p.exists()]
     if not paths:
         print(f'{name}: нет файла')
-        failed |= name in {'claude-desktop', 'codex'}
+        failed |= name in required_clients
     for path in paths:
         try:
             config = tomllib.loads(path.read_text()) if path.suffix == '.toml' else json.loads(path.read_text())
@@ -117,11 +189,13 @@ for name, candidates in m.TARGETS.items():
                 raise ValueError('пароль в env клиента запрещён')
             if not env.get('PGPASSFILE'):
                 raise ValueError('PGPASSFILE отсутствует')
-            if name in {'claude-desktop', 'codex'}:
-                for key in ('TG_ARCHIVE_CHATS_FILE', 'LAZGRAM_PROFILE', 'LAZGRAM_SYNC_ACCOUNT', 'LAZGRAM_SYNC_MCP_SCRIPT',
-                            'TG_ARCHIVE_CACHE_ACCOUNT_KEY', 'TG_ARCHIVE_CACHE_TTL_SECONDS'):
-                    if not env.get(key):
-                        raise ValueError(f'{key} отсутствует')
+            if name in required_clients:
+                missing = [key for key in required_keys
+                           if not isinstance(env.get(key), str) or not env[key].strip()]
+                if missing:
+                    print(f'{path}: FAIL (нет обязательных ключей: {", ".join(missing)})')
+                    failed = True
+                    continue
             print(f'{path}: parse PASS, tg-archive=True, lazgram={"lazgram" in servers}')
         except (ValueError, KeyError, TypeError, OSError) as error:
             print(f'{path}: FAIL ({type(error).__name__})')
@@ -136,9 +210,13 @@ fi
 
 section "pg_hba_file_rules"
 if sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "SELECT line_number, type, database, user_name, auth_method, error FROM pg_hba_file_rules ORDER BY line_number"; then
-  hba_errors=$(sudo -u postgres psql -X -v ON_ERROR_STOP=1 -tAc "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL")
-  if [ "$hba_errors" = "0" ]; then
+  if hba_counts=$(sudo -u postgres psql -X -v ON_ERROR_STOP=1 -tAc \
+      "SELECT count(*) FILTER (WHERE error IS NOT NULL), count(*) FILTER (WHERE auth_method = 'trust') FROM pg_hba_file_rules") \
+      && [[ "$hba_counts" =~ ^0\|[0-9]+$ ]]; then
     ok "pg_hba_file_rules без ошибок"
+    if [ "${hba_counts#*|}" != "0" ]; then
+      warn "pg_hba_file_rules: правил trust — ${hba_counts#*|}"
+    fi
   else
     bad "pg_hba_file_rules: ошибка запроса или разбора"
   fi

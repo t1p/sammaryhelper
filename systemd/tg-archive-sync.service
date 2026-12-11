@@ -5,8 +5,9 @@ Description=Инкрементальный синк tg-archive через Lazgra
 Type=oneshot
 WorkingDirectory=%h/dev/github/Sammaryhelper
 Environment=TG_ARCHIVE_CHATS_FILE=%h/dev/github/Sammaryhelper/lazgram_sync/chats.json
+Environment=LAZGRAM_SYNC_MAX_FLOOD_WAIT_SECONDS=300
 EnvironmentFile=%h/.config/tg-archive/sync.env
-ExecStart=%h/dev/github/Sammaryhelper/.venv-archive-mcp/bin/python -m lazgram_sync.cli --config %h/dev/github/Sammaryhelper/lazgram_sync/chats.json --account prod
-TimeoutStartSec=infinity
+ExecStart=%h/dev/github/Sammaryhelper/.venv-archive-mcp/bin/python -m lazgram_sync.cli --config %h/.config/tg-archive/timer-chats.json --account prod
+TimeoutStartSec=600s
 UMask=0077
 Nice=10
