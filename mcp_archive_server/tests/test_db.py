@@ -2,12 +2,20 @@
 
 import asyncio
 import datetime
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from mcp_archive_server.db import ArchiveConfig, ArchiveDB
 from utils.cache_flags import parse_lazgram_cache_enabled
+
+
+@pytest.fixture(autouse=True)
+def configured_allowlist(tmp_path, monkeypatch):
+    path=tmp_path/"chats.json"
+    path.write_text(json.dumps({"account_id":"79253010707","chats":[{"chat_id":100}]}))
+    monkeypatch.setenv("TG_ARCHIVE_CHATS_FILE",str(path))
 
 
 def test_parse_lazgram_cache_enabled_true_variants():
@@ -483,3 +491,38 @@ def test_cache_ttl_validation_and_resolver_freshness():
     row = db._chat_candidates([{"chat_id": 1, "last_seen": None}], "id")[0]
     assert row["_freshness"]["stale"] is True
     assert row["_freshness"]["confidence"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_allowlist_fails_closed_before_lazgram(monkeypatch,tmp_path):
+    db=ArchiveDB(ArchiveConfig())
+    fetch=AsyncMock()
+    monkeypatch.setattr(db,"_fetch_lazgram_history",fetch)
+    load=MagicMock()
+    monkeypatch.setattr("mcp_archive_server.db.LazgramConfig.load",load)
+    for chat_id in [None,999,True]:
+        assert "chat_not_allowed" in (await db._try_lazgram_fallback(chat_id))["error"]
+    for content in [None,"{",'{"account_id":"x","chats":[]}']:
+        path=tmp_path/"bad.json"
+        if content is not None: path.write_text(content)
+        elif path.exists(): path.unlink()
+        monkeypatch.setenv("TG_ARCHIVE_CHATS_FILE",str(path))
+        assert "allowlist_unavailable" in (await db._try_lazgram_fallback(100))["error"]
+    fetch.assert_not_called()
+    load.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_stale_resolve_never_calls_live():
+    db=ArchiveDB(ArchiveConfig(cache_ttl_seconds=60))
+    conn=AsyncMock()
+    conn.fetch.return_value=[{"chat_id":100,"last_seen":datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(hours=1)}]
+    db.pool=MagicMock()
+    db.pool.acquire.return_value.__aenter__=AsyncMock(return_value=conn)
+    db.pool.acquire.return_value.__aexit__=AsyncMock()
+    db._try_lazgram_fallback=AsyncMock()
+    row=(await db.resolve_chat("100","79253010707"))[0]
+    assert row["_freshness"]["stale"]
+    assert row["_freshness"]["reason"]=="metadata_refresh_unavailable"
+    assert row["_freshness"]["source"]!="live"
+    db._try_lazgram_fallback.assert_not_called()

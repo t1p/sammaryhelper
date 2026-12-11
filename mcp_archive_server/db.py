@@ -20,7 +20,7 @@ from typing import Any, Optional
 
 import asyncpg
 
-from lazgram_sync.config import LazgramConfig
+from lazgram_sync.config import LazgramConfig, require_allowed_chat
 from lazgram_sync.lazgram_client import LazgramClient, LazgramError
 from lazgram_sync.mapping import build_tg_map_message
 from utils.cache_flags import parse_lazgram_cache_enabled
@@ -482,6 +482,9 @@ class ArchiveDB:
                        "_freshness": self.freshness(r.get("last_seen"), "cache"),
                        "title_confidence": "low" if not r.get("title_live") else "cached"}
                       for r in rows]
+        for candidate in candidates:
+            if candidate["_freshness"]["stale"]:
+                candidate["_freshness"]["reason"] = "metadata_refresh_unavailable"
         if len(candidates) == 1:
             candidates[0]["unambiguous"] = True
         return candidates
@@ -519,6 +522,7 @@ class ArchiveDB:
                                      account_id: Optional[str] = None) -> dict[str, Any]:
         try:
             account_key = os.environ.get("TG_ARCHIVE_CACHE_ACCOUNT_KEY", "igor")
+            require_allowed_chat(chat_id, account_id, account_key if account_id is None else None)
             profile = os.environ.get("LAZGRAM_PROFILE", "prod")
             if account_id is not None:
                 async with self.pool.acquire() as conn:
@@ -559,6 +563,8 @@ class ArchiveDB:
             return result
         except asyncio.TimeoutError:
             return {"error": "LazGram timeout"}
+        except ValueError as exc:
+            return {"error": str(exc)}
         except LazgramError as exc:
             # LazGram error is read-only protocol status; never log message bodies.
             return {"error": str(exc)}
