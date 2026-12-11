@@ -32,25 +32,30 @@ else
 fi
 
 section "Запись отклоняется"
-if PGPASSFILE=~/.pgpass psql "host=localhost user=tg_archive_ro dbname=telegram_summarizer" -c "INSERT INTO tg_map.sync_run(source) VALUES ('check')" >/tmp/check-write.out 2>&1; then
-  bad "запись прошла (не должна была!)"
+if PGPASSFILE=~/.pgpass psql -X -v ON_ERROR_STOP=1 -v VERBOSITY=verbose "host=localhost user=tg_archive_ro dbname=telegram_summarizer" -c "INSERT INTO tg_map.sync_run(source) SELECT 'check' WHERE false" >/tmp/check-write.out 2>&1; then
+  bad "INSERT разрешён (строк не создано, но права неверны)"
+elif grep -Eq 'ERROR:  (25006|42501):' /tmp/check-write.out; then
+  ok "INSERT отклонён с SQLSTATE 25006/42501"
 else
-  ok "запись отклонена"
+  bad "неожиданная ошибка проверки записи: $(cat /tmp/check-write.out)"
 fi
 
 section "ai_requests/ai_responses недоступны"
-if PGPASSFILE=~/.pgpass psql "host=localhost user=tg_archive_ro dbname=telegram_summarizer" -c "SELECT * FROM ai_requests LIMIT 1" >/tmp/check-ai.out 2>&1; then
-  bad "ai_requests доступен (не должен быть!)"
-else
-  ok "ai_requests недоступен"
-fi
+for table in ai_requests ai_responses; do
+  if PGPASSFILE=~/.pgpass psql -X -v ON_ERROR_STOP=1 -v VERBOSITY=verbose "host=localhost user=tg_archive_ro dbname=telegram_summarizer" -c "SELECT 1 FROM public.$table LIMIT 0" >/tmp/check-ai.out 2>&1; then
+    bad "$table доступен (не должен быть!)"
+  elif grep -Eq 'ERROR:  42501:' /tmp/check-ai.out; then
+    ok "$table недоступен (SQLSTATE 42501)"
+  else
+    bad "неожиданная ошибка проверки $table: $(cat /tmp/check-ai.out)"
+  fi
+done
 
 section "Счётчики архива"
-counts=$(sudo -u postgres psql telegram_summarizer -tAc "SELECT (SELECT count(*) FROM dialogs)||'|'||(SELECT count(*) FROM messages)||'|'||(SELECT count(*) FROM topics)" 2>/dev/null)
-if [ "$counts" = "2010|49607|221" ]; then
-  ok "dialogs|messages|topics = $counts"
+if python3 "$REPO_ROOT/scripts/check-archive-counts.py"; then
+  ok "сохранность public относительно явного baseline подтверждена"
 else
-  bad "счётчики разошлись: $counts (ожидалось 2010|49607|221)"
+  bad "проверка public/baseline не пройдена"
 fi
 
 section "MCP-сервер поднимается (.venv-archive-mcp)"
