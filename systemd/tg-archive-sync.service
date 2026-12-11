@@ -1,0 +1,12 @@
+[Unit]
+Description=Инкрементальный синк tg-archive через Lazgram
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/dev/github/Sammaryhelper
+Environment=TG_ARCHIVE_CHATS_FILE=%h/dev/github/Sammaryhelper/lazgram_sync/chats.json
+EnvironmentFile=%h/.config/tg-archive/sync.env
+ExecStart=%h/dev/github/Sammaryhelper/.venv-archive-mcp/bin/python -m lazgram_sync.cli --config %h/dev/github/Sammaryhelper/lazgram_sync/chats.json --account prod
+TimeoutStartSec=infinity
+UMask=0077
+Nice=10

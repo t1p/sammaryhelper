@@ -1,0 +1,11 @@
+[Unit]
+Description=Периодический инкрементальный синк tg-archive
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=15min
+AccuracySec=1s
+Unit=tg-archive-sync.service
+
+[Install]
+WantedBy=timers.target

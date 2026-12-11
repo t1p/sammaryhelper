@@ -21,6 +21,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -38,21 +39,33 @@ TARGETS: dict[str, list[Path]] = {
         for app in ("Code", "Code - OSS", "VSCodium", "Cursor")
     ],
     "cursor": [Path.home() / ".cursor" / "mcp.json"],
+    "codex": [Path.home() / ".codex" / "config.toml"],
 }
 
 
-def build_server_entry(*, repo_root: Path, python_bin: Path, accounts: str) -> dict[str, Any]:
+def build_server_entry(*, repo_root: Path, python_bin: Path, accounts: str, profile: str = "prod", cache_key: str = "igor",
+                       lazgram_script: str = "", pgpassfile: str = "", ttl: int = 3600) -> dict[str, Any]:
     return {
         "command": str(python_bin),
         "args": ["-m", "mcp_archive_server.server"],
         "env": {
             "PYTHONPATH": str(repo_root),
+            "TG_ARCHIVE_CHATS_FILE": str(repo_root / "lazgram_sync/chats.json"),
             "TG_ARCHIVE_DB_HOST": "localhost",
             "TG_ARCHIVE_DB_PORT": "5432",
             "TG_ARCHIVE_DB_NAME": "telegram_summarizer",
             "TG_ARCHIVE_DB_USER": "tg_archive_ro",
             "TG_ARCHIVE_ACCOUNTS": accounts,
-            "PGPASSFILE": str(Path.home() / ".pgpass"),
+            "PGPASSFILE": pgpassfile or str(Path.home() / ".pgpass"),
+            "LAZGRAM_CACHE_ENABLED": "true",
+            "LAZGRAM_PROFILE": profile,
+            "LAZGRAM_SYNC_ACCOUNT": profile,
+            "TG_ARCHIVE_CACHE_ACCOUNT_KEY": cache_key,
+            "TG_ARCHIVE_CACHE_TTL_SECONDS": str(ttl),
+            "LAZGRAM_SYNC_NODE_BIN": shutil.which("node") or "/usr/bin/node",
+            "LAZGRAM_SYNC_MCP_SCRIPT": lazgram_script or str(Path.home() / "dev/lazgram/src/interface/mcp/lazgram-mcp.mjs"),
+            "LAZGRAM_SYNC_TIMEOUT_MS": "30000",
+            "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"),
         },
     }
 
@@ -85,9 +98,10 @@ def first_existing(candidates: list[Path]) -> Optional[Path]:
 
 
 def backup(path: Path) -> Path:
-    ts = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
+    ts = datetime.now().strftime("%Y-%m-%dT%H-%M-%S-%f")
     backup_path = path.with_name(f"{path.name}.bak-{ts}")
     shutil.copy2(path, backup_path)
+    os.chmod(backup_path, 0o600)
     return backup_path
 
 
@@ -105,15 +119,31 @@ def write_target(
         print(f"  {name}: конфиг не найден (искал в {len(candidates)} местах); используйте --create")
         return
 
+    toml = None
+    if path.suffix == ".toml":
+        import tomlkit as toml  # уже установлен на x200; сохраняет чужие секции/комментарии
     existing: Optional[dict[str, Any]] = None
     if path.exists():
-        try:
-            existing = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            print(f"  {name}: {path} — невалидный JSON ({exc}); не трогаю")
-            return
+        text = path.read_text(encoding="utf-8")
+        existing = toml.parse(text) if toml else json.loads(text)
+        if not isinstance(existing, dict):
+            raise ValueError(f"{path}: конфиг должен быть объектом")
+        container = "mcp_servers" if toml else "mcpServers"
+        if container in existing and not isinstance(existing[container], dict):
+            raise ValueError(f"{path}: {container} должен быть объектом")
 
-    if uninstall:
+    if toml:
+        config = existing if existing is not None else toml.document()
+        servers = config.get("mcp_servers", {})
+        changed = SERVER_KEY in servers if uninstall else servers.get(SERVER_KEY) != entry
+        if changed:
+            if uninstall:
+                del servers[SERVER_KEY]
+            else:
+                if "mcp_servers" not in config:
+                    config["mcp_servers"] = toml.table()
+                config["mcp_servers"][SERVER_KEY] = entry
+    elif uninstall:
         config, changed = remove_from_config(existing)
     else:
         config, changed = merge_config(existing, entry)
@@ -131,8 +161,18 @@ def write_target(
         backup_path = backup(path)
         print(f"  {name}: бэкап -> {backup_path}")
 
-    path.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.chmod(path, 0o600)
+    content = toml.dumps(config) if toml else json.dumps(config, indent=2, ensure_ascii=False) + "\n"
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     action = "удалена запись tg-archive из" if uninstall else "обновлён"
     print(f"  {name}: {action} {path}")
 
@@ -142,11 +182,18 @@ def main() -> None:
     parser.add_argument("--targets", help="через запятую: " + ",".join(TARGETS))
     parser.add_argument("--accounts", default="prod:79253010707", help="TG_ARCHIVE_ACCOUNTS, по умолчанию prod:79253010707")
     parser.add_argument("--python-bin", default=str(REPO_ROOT / ".venv-archive-mcp" / "bin" / "python"))
+    parser.add_argument("--lazgram-profile", default="prod")
+    parser.add_argument("--cache-account-key", default="igor")
+    parser.add_argument("--lazgram-script", default="")
+    parser.add_argument("--pgpassfile", default="")
+    parser.add_argument("--cache-ttl", type=int, default=3600)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--create", action="store_true", help="создавать конфиг, если файла нет")
     parser.add_argument("--uninstall", action="store_true", help="удалить только запись tg-archive")
     args = parser.parse_args()
 
+    if args.cache_ttl <= 0:
+        parser.error("--cache-ttl должен быть положительным")
     names = args.targets.split(",") if args.targets else list(TARGETS)
     for name in names:
         if name not in TARGETS:
@@ -157,6 +204,8 @@ def main() -> None:
         repo_root=REPO_ROOT,
         python_bin=Path(args.python_bin),
         accounts=args.accounts,
+        profile=args.lazgram_profile, cache_key=args.cache_account_key,
+        lazgram_script=args.lazgram_script, pgpassfile=args.pgpassfile, ttl=args.cache_ttl,
     )
 
     action = "удаление" if args.uninstall else "регистрация"
@@ -170,8 +219,12 @@ def main() -> None:
             create=args.create,
             uninstall=args.uninstall,
         )
-    print("Перезапустите клиент, чтобы изменения применились.")
+    print("Конфиг прочтёт новый процесс клиента; перезапуск не выполнялся.")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError, ImportError) as error:
+        print(f"Ошибка установки: {error}", file=sys.stderr)
+        raise SystemExit(1)
