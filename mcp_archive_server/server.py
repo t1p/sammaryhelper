@@ -85,17 +85,24 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
 mcp = FastMCP(
     "telegram-archive",
     instructions=(
-        "Архив — снапшот Telegram на 2025 год, один аккаунт. Он надёжен для "
-        "chat_id и для ИСТОРИЧЕСКИХ названий чатов; текущие названия и "
-        "свежие сообщения бери в lazgram. Порядок работы: resolve_chat "
-        "(принимает id, @username, точное или частичное название, старое "
-        "название) -> получить chat_id -> точечный вызов "
-        "lazgram_history/lazgram_chats с этим id. Массовые обходы живого "
-        "аккаунта не нужны и опасны (rate-limit). search_chats/list_chats/"
-        "get_chat остаются для точечных запросов, но не первый выбор — "
-        "начинай с resolve_chat. Сообщения закешированы только для 130 из "
-        "2010 диалогов — coverage:'none' в ответах означает, что для этого "
-        "чата в архиве нет сообщений вообще, а не что их не было."
+        "Порядок работы: resolve_chat по id, @username или названию, затем "
+        "get_recent_messages с найденным chat_id и тем же аккаунтом. "
+        "Неоднозначные кандидаты требуют выбора чата. source показывает "
+        "источник: cache, live или archive. Проверяй _freshness: возраст, "
+        "ttl_seconds, stale, confidence и reason. TTL настраивается через "
+        "TG_ARCHIVE_CACHE_TTL_SECONDS; свежий кэш читается без сети, "
+        "устаревший или неполный дозагружается через LazGram с записью в кэш. "
+        "При недоступном live возвращается доступный кэш с stale и причиной; "
+        "проверяй cache_written/cache_write_error отдельно от source=live. "
+        "Живые запросы разрешены только единым TG_ARCHIVE_CHATS_FILE и "
+        "согласованным account/profile. Ошибка чтения allowlist запрещает "
+        "live; не обходи отказ прямыми lazgram_history/lazgram_chats. "
+        "Названия могут быть историческими: stale resolve_chat сообщает "
+        "metadata_refresh_unavailable. Загрузка истории не подтверждает "
+        "актуальность названия и не обновляет метаданные. coverage='none' "
+        "означает отсутствие доступных данных, а не отсутствие сообщений. "
+        "Полноту и границы истории оценивай отдельно от свежести; массовый "
+        "обход живого аккаунта не нужен."
     ),
     lifespan=app_lifespan,
 )
