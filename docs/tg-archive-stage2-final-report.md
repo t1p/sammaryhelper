@@ -5,7 +5,34 @@
 
 ## Результат и открытая приёмка
 
-Выполнены TTL/read-through сообщений, строгий allowlist/account/profile, состояние полноты, возобновляемая пагинация, запись старта/прерывания sync и два ограниченных timer-прогона для 9 configured чатов. Исторический потолок 9951 преодолён для Board и РП. Это не полная приёмка исходного задания: 7 исходных тонких кэшей вне allowlist; целевой список 15 не задан; refresh метаданных resolve_chat недоступен. Регулярный timer disabled. trust не изменён. Клиенты не перезапускались.
+Выполнены TTL/read-through сообщений, строгий allowlist/account/profile, состояние полноты, возобновляемая пагинация, запись старта/прерывания sync и два ограниченных timer-прогона для прежних9 configured чатов. Исторический потолок9951 преодолён для Board и РП. После решения владельца целевой allowlist содержит ровно10 ID; спор15/16 закрыт выбором состава. Три новых чата проверены по100 сообщений с live/cache write, QA170: bounded PASS, полная история PARTIAL. Refresh метаданных resolve_chat недоступен. Регулярный timer disabled по последнему поручению; trust не изменён. Клиенты не перезапускались.
+
+## Актуализация после решения владельца: allowlist10 и план E
+
+Фактический allowlist `/home/voyager/dev/github/Sammaryhelper/lazgram_sync/chats.json`, SHA256 `fa78c6162be940ded6b4884369a92031c40f2dcf0d97ae8fb8a5fa8845f42bdc`:
+
+| chat_id | Кэш после проверки, строк | Статус проверки |
+|---|---:|---|
+| -1003839707989 | 10500 | Сохранён, live повторно не вызывался |
+| -1001798357244 | 12715 | Сохранён, live повторно не вызывался |
+| -1001784614029 | 1316 | Сохранён, live повторно не вызывался |
+| -1001732719258 | 347 | Сохранён, live повторно не вызывался |
+| -1001546125362 | 1028 | Сохранён, live повторно не вызывался |
+| -1001520327772 | 1547 | Сохранён, live повторно не вызывался |
+| -1001239694752 | 15258 | Сохранён, live повторно не вызывался |
+| -1001941169217 | 100 (до:1) | Третий фонд: live100/100, cache_written=true |
+| 191153115 | 100 (до:1) | Антон Ехин: live100/100, cache_written=true |
+| 1093013851 | 100 (до:1) | Юрий Макаров: live100/100, cache_written=true |
+
+Время runtime3: 2026-12-11 17:28:24–17:28:25UTC. Для всех3 `stale=false`, `confidence=high`, без cache_write_error; `complete=false`, `limit_reason=requested_limit`. Это ограниченная проверка чтения100, не полная выгрузка истории. Последующий полный backfill не выполнялся.
+
+Удалены из allowlist -1003859095512 и -1003701077081; кэш2277/3305 не удалялся и не менялся. Все остальные9 cache summaries (7 сохранённых+2 исключённых) совпали до/после по counts/min/max/cached_at/PK digest. Live history вызывался только для3 новых. Чужой account/profile и excluded2 отклонены до history, wrong sync profile — до создания LazGram client. Остальные4 исходных thin (-1002765462288, -1001687384901, -1001372152834, -4025464274) не разрешены и live не читались.
+
+QA170: PASS bounded allowlist10/10 + runtime3 evidence; history completeness PARTIAL. `owner10-gate.txt`: exit0, `git diff --check`: PASS. Evidence в RB и `/tmp/tg-archive-stage2-evidence`: `owner10-before.json`, `owner10-check.py`, `owner10-runtime.json`, `owner10-evidence-check.txt`, `owner10-gate.txt`. QA проверил developer-runtime evidence, собственного x200 runtime не выполнял. Timer disabled/inactive; прежние timer5/6 остаются доказательством только старого состава9.
+
+План `docs/tg-archive-phase-e-plan.md` подготовлен с inventory ролей/потребителей/источников пароля, текущими6HBA trust-строками и двумя proposed diff, per-role reload/positive-negative probes/rollback. QA принял4 уточнения: обязательный owner/mode/readers gate до fresh app/client probes, матрицаIPv4/IPv6 всех pilot ролей и peer-only E3, свежие replication/WAL receiver/slots/standby проверки, точные rollback triggers/proofs. План достаточен для отдельного GO, но НЕ ПРИМЕНЁН. HBA SHA остался `e6305f548fd8096217d02a8f93b5c50716d58df1d2441b12346dfe57db7027fd`; HBA, пароли и reload не менялись.
+
+Ранее опубликованный отчёт: commit `8c27d967ae1c672f91650e995b629ebbd3e17d28`, ClickUp comment `1201280000209170`, attachment `9b5535c0-be1d-42ee-994c-d2bf5e882111.md`; оба receipt verified=true (write200/reread200). Настоящая актуализация сохраняет исторические свидетельства ниже; они не описывают текущий состав allowlist.
 
 ## Код и откат
 
@@ -28,7 +55,7 @@ RB: `/home/voyager/backup/tg-archive-stage2-20261211T082132799506Z` (катал�
 - `5ab1aa0` — актуальные FastMCP.instructions; QA139 закрыл дефект.
 - `0f424a21ba6dd058f85b74622983c99cfdc77568` (`0f424a2`) — installer/check/self-check/README/docs/units, 8 файлов.
 
-Frontend зафиксирован после итогового QA139. SHA коммита самого отчёта публикуется в итоговом комментарии ClickUp; включение собственного SHA в содержимое файла создало бы циклическую зависимость. `lazgram_sync/chats.json` остаётся исходным untracked runtime-конфигом, в commit не добавлялся. Push/PR не выполнялись.
+Frontend зафиксирован после итогового QA139. SHA коммита самого отчёта публикуется в итоговом комментарии ClickUp; включение собственного SHA в содержимое файла создало бы циклическую зависимость. `lazgram_sync/chats.json` остаётся untracked runtime-конфигом (состав10 выбран владельцем), в commit не добавлялся. Push/PR не выполнялись.
 
 ## Проверки этапов
 
@@ -38,10 +65,10 @@ Frontend зафиксирован после итогового QA139. SHA ко�
 |---|---|---|
 | 0 | PASS по evidence отката/restore | Независимый QA runtime x200 не выполнялся. |
 | 1 | PARTIAL | resolve_chat metadata refresh недоступен; ограничение требует решения владельца. |
-| 2 | PARTIAL | 7 исходных thin вне allowlist; точный целевой состав15 не задан. |
+| 2 | PARTIAL; bounded10/10+runtime3 PASS | Владелец выбрал10 ID; новые3 по100, complete=false/requested_limit; полной истории нет. |
 | 3 | PASS двух bounded runs; PARTIAL регулярного режима | Timer disabled, включение регулярных15min отдельно. |
 | 4 | PASS статической установки / PARTIAL применения | Файлы/self-check проверены; новые процессы клиентов не запускались. |
-| 5 | PARTIAL/BLOCKED | Password handshake/отказ без пароля не доказаны при trust; закрытие trust ждёт отдельного «да». |
+| 5 | PARTIAL/BLOCKED | План E принят QA только для review; HBA не применён, handshake/отказ без пароля ждут отдельного GO. |
 | 6 | PASS docs/instructions/gate; публикация отдельным receipt | QA139 закрыл дефект FastMCP.instructions; tests31/gate0. Frontend0f424a2 зафиксирован. Отчёт публикуется после своего commit, receipt дополняет этот файл. |
 
 Общего PASS этапов0–6 нет; успешные ограниченные проверки не закрывают перечисленные критерии.
@@ -50,7 +77,7 @@ Frontend зафиксирован после итогового QA139. SHA ко�
 |---|---|---|
 | 0 | Тег/закрытый RB/manifest/restore | Исходный gate красный только из-за старых ожидаемых счётчиков; исходный вывод сохранён. После согласованного baseline2018/88034/221 gate0. Данные не откатывались к49607. |
 | 1 | TTL/cache/live/outage, allowlist, isolation | Exact snapshot996dc5a:56 tests PASS, gate0. QA нашёл и затем подтвердил исправления allowlist/default-profile. resolve_chat stale сообщает metadata_refresh_unavailable, без live-проверки названия. |
-| 2 | 004state, pagination/resume, глубина | a1bcc4c:97tests PASS, migrationv3/gate0. Последний suite98 PASS/14.03s, cancellation2 PASS/4.56s. Первая bounded попытка прервана600s; один resume exit0, gate0. 7 исходных thin не проверены live. |
+| 2 | 004state, pagination/resume, глубина | a1bcc4c:97tests PASS, migrationv3/gate0. Последний suite98 PASS/14.03s, cancellation2 PASS/4.56s. Первая bounded попытка прервана600s; один resume exit0, gate0. На первоначальном этапе7thin не проверялись live; позже3 выбранных владельцем проверены по100, остальные4 исключены. |
 | 3 | Два timer-run по9, max_pages1 | sync_run5/6 success,18chat_sync, два JOB_RESULT=done, cached_at вырос у9 после КАЖДОГО запуска. final gate0. Timer disabled; рабочего регулярного запуска нет. |
 | 4 | Desktop/Codex configs с .bak | JSON/TOML parse, installer self-check, запись lazgram сохранена. Процессы клиентов не перезапускались, применение ими новых env не утверждается. |
 | 5 | pgpass найден/использован, writer tg_map_rw | Строка pgpass соответствует существующему SCRAM-verifier, чужие записи сохранены, роль не ротировалась. Реальный обязательный password handshake и отказ без пароля НЕ проверены из-за trust. |
@@ -75,7 +102,7 @@ Baseline проверяет исходные PK и отсутствие паде
 
 Для stale resolve_chat: возраст/TTL/уверенность и `reason=metadata_refresh_unavailable`; source не становится live, last_seen не освежается без проверки. Для get_recent_messages ошибка записи отмечается cache_write_error; живой ответ сам по себе не доказывает сохранение. `stage2-point-reads100.json`: каждый из9 configured запросов вернул100 с live/write; это не тест 7 thin outside.
 
-## 9 configured: финальный снимок
+## Исторический снимок прежних9 configured до выбора10
 
 Read-only REPEATABLE READ snapshot `2026-12-11 13:36:51.992556+00:00`, данные БД, без вызова LazGram. Названия могут быть историческими; пустое название не додумывалось.
 
@@ -95,9 +122,9 @@ Read-only REPEATABLE READ snapshot `2026-12-11 13:36:51.992556+00:00`, данн�
 
 Глубина в bounded-backfill-before/after: Board10051→15256, min124946219008→119975968768, oldest2025-12-18→2025-11-01; РП10051→12715, min141232701440→138935271424, oldest2025-12-04→2025-11-01. Это реальная историческая дозагрузка. Последующие timer-run добавили Board ещё2 строки.
 
-## 9 outside: только наблюдаемый кэш, без live
+## Исторический снимок прежних9 outside до выбора10
 
-Это кандидаты для решения владельца, не автоматически разрешённые чаты и не выбранные6 из9. Ровно7 строк с cached_count=1 соответствуют исходным тонким кэшам. Вместе с9configured это минимум16 разныхID.
+На момент этого снимка это были кандидаты для решения владельца, без автоматического разрешения live. Текущее решение10 и последующие live3 приведены выше. Ровно7 строк с cached_count=1 соответствуют исходным тонким кэшам. Вместе с9configured это минимум16 разныхID.
 
 | chat_id | Название из БД | Строк | Исходный thin |
 |---|---|---:|---|
@@ -148,12 +175,12 @@ Units: `/home/voyager/.config/systemd/user/tg-archive-sync.{service,timer}`. Env
 
 HBA trust остался. `server_scram_handshake_tested=false`: использование passfile и соответствие verifier НЕ доказывают, что сервер потребовал пароль. Вход без пароля не проверялся/не объявляется отклонённым; HBA/пароли чужих ролей не менялись, PostgreSQL не перезапускался. Закрытие trust и проверка обязательной аутентификации — отдельный гейт «да» Игоря.
 
-## Оставшиеся решения
+## Оставшиеся решения (актуально после выбора10)
 
-1. Утвердить точный целевой список15 и допустимость live для7 исходных thin; сейчас только9 разрешённых.
+1. Состав выбран владельцем: ровно10. Новые3 успешно проверены по100; полная история остаётся PARTIAL. Остальные4 thin исключены из целевого состава.
 2. Принять или изменить ограничение resolve_chat metadata_refresh_unavailable.
 3. Отдельно решить включение регулярного15min timer; сейчас disabled.
-4. Отдельное «да» на закрытие trust и проверки обязательности пароля.
-5. Итоговое QA139 допускает публикацию отчёта о частичном выполнении. Финальная публикация выполняется после commit файла через approved clickup-access-layer с policy/rate/idempotency/write→reread→verified receipt; статус задачи не закрывается. Промежуточный PASS туда не отправлялся.
+4. Отдельное «да» на конкретный план E, включая выбранный вариант E3; только после этого HBA/reload/auth probes. План QA-reviewed, не применён.
+5. QA139 допустил первую публикацию частичного результата (receipt verified выше); QA170 подтвердил последующий bounded10/3 PASS при history PARTIAL. Дополнение публикуется после commit через approved clickup-access-layer с policy/rate/idempotency/write→reread→verified receipt; статус задачи не закрывается.
 
 Секреты/тексты переписки/дампы не включены. Доказательства доступны также в `/tmp/tg-archive-stage2-evidence` у QA. Runtime x200 исполняли backend/frontend; QA независимо проверял код/stub/evidence, собственного x200 runtime не выполнял.
