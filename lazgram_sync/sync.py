@@ -431,6 +431,7 @@ async def _run_cache_sync(job, config=None, dry_run=False, extra_env=None):
                                 await pool.execute("""INSERT INTO tg_map.chat_sync_state(account_key,chat_id,last_error)
                                     VALUES($1,$2,$3) ON CONFLICT(account_key,chat_id)
                                     DO UPDATE SET last_error=EXCLUDED.last_error""",job.account_key,result.chat_id,type(exc).__name__)
+                            break
                 if not dry_run:
                     failed=any(r.error for r in summary.results)
                     await lock.execute("""INSERT INTO tg_map.sync_run(source,started_at,finished_at,rows_seen,rows_written,status,error)

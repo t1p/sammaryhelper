@@ -69,5 +69,13 @@ async def test_partial_refresh_and_interrupted_incremental_never_skip_gap(temp_p
         assert state["sync_head_id"]==400 and state["incremental_cursor"] is None
         assert state["is_complete"]
         assert await admin.fetchval("SELECT count(*) FROM tg_map.message_cache WHERE chat_id=100")==400
+        class Offline(Client):
+            async def history(self,**kwargs):raise RuntimeError("offline")
+        monkeypatch.setattr("lazgram_sync.sync.LazgramClient",Offline)
+        path.write_text(json.dumps({"account_id":"79253010707","chats":[{"chat_id":100},{"chat_id":101}]}))
+        job.chats.append(ChatTarget(chat_id=101))
+        failed=await run_sync(job,config)
+        assert len(failed.results)==1 and failed.results[0].error=="offline"
+        assert await admin.fetchval("SELECT count(*) FROM tg_map.message_cache WHERE chat_id=100")==400
     finally:
         await admin.close()
