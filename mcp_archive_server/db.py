@@ -694,6 +694,9 @@ class ArchiveDB:
         return os.environ.get("TG_MAP_RW_PASSWORD")
 
     async def get_stats(self) -> dict[str, Any]:
+        """Свежесть архива по живому кэшу (tg_map.message_cache) и журналу синка
+        (tg_map.sync_run). Старый импорт (public.dialogs/messages) возвращается
+        отдельным блоком historical_import и на «свежесть» не влияет."""
         async with self.pool.acquire() as conn:
             dialogs_by_type = await conn.fetch(
                 "SELECT type, COUNT(*) AS count FROM dialogs GROUP BY type ORDER BY count DESC"
@@ -708,7 +711,42 @@ class ArchiveDB:
                     (SELECT MIN(date) FROM messages) AS oldest_message_date
                 """
             )
+            cache = await conn.fetchrow(
+                """
+                SELECT COUNT(*) AS messages_count,
+                       COUNT(DISTINCT (account_key, chat_id)) AS chats_count,
+                       MAX(sent_at) AS newest_message_at,
+                       MIN(sent_at) AS oldest_message_at,
+                       MAX(cached_at) AS last_cached_at
+                FROM tg_map.message_cache
+                """
+            )
+            last_success = await self._fetch_sync_run(
+                conn, "WHERE status = 'success' ORDER BY id DESC LIMIT 1"
+            )
+            last_run = await self._fetch_sync_run(conn, "ORDER BY id DESC LIMIT 1")
         return {
-            "dialogs_by_type": [dict(r) for r in dialogs_by_type],
-            **dict(totals),
+            "live_cache": {
+                "source": "tg_map.message_cache",
+                **dict(cache),
+                "last_success_sync": last_success,
+                "last_sync_run": last_run,
+            },
+            "historical_import": {
+                "note": "исторический импорт (public.dialogs/messages), не обновляется синком",
+                "dialogs_by_type": [dict(r) for r in dialogs_by_type],
+                **dict(totals),
+            },
         }
+
+    @staticmethod
+    async def _fetch_sync_run(conn, tail: str) -> Optional[dict[str, Any]]:
+        """Строка tg_map.sync_run или None, если таблицы/прав нет: статистика не должна падать."""
+        try:
+            row = await conn.fetchrow(
+                "SELECT id, source, status, started_at, finished_at, rows_seen, rows_written, error "
+                f"FROM tg_map.sync_run {tail}"
+            )
+        except (asyncpg.InsufficientPrivilegeError, asyncpg.UndefinedTableError):
+            return {"unavailable": True}
+        return dict(row) if row else None

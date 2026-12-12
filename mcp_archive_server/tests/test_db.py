@@ -567,3 +567,76 @@ async def test_default_account_profile_mismatch_never_reads_or_writes(monkeypatc
     monkeypatch.setenv("LAZGRAM_PROFILE","test")
     assert (await db._try_lazgram_fallback(100))["error"]=="profile_mapping_mismatch"
     fetch.assert_not_called();write.assert_not_called();load.assert_not_called()
+
+
+def _stats_db(fetchrow_side_effect, dialogs_by_type=None):
+    db = ArchiveDB(ArchiveConfig())
+    conn = AsyncMock()
+    conn.fetch.return_value = dialogs_by_type or [{"type": "Чат", "count": 2}]
+    conn.fetchrow.side_effect = fetchrow_side_effect
+    db.pool = MagicMock()
+    db.pool.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
+    db.pool.acquire.return_value.__aexit__ = AsyncMock()
+    return db, conn
+
+
+def test_get_stats_reports_freshness_from_cache_and_sync_run():
+    old = datetime.datetime(2026, 11, 2, 13, 27, 58)
+    new = datetime.datetime(2026, 12, 12, 11, 35, 31)
+    totals = {
+        "dialogs_count": 2018, "messages_count": 88034, "dialogs_last_synced": old,
+        "newest_message_date": old, "oldest_message_date": datetime.datetime(2018, 1, 8),
+    }
+    cache = {
+        "messages_count": 50471, "chats_count": 10, "newest_message_at": new,
+        "oldest_message_at": old, "last_cached_at": new,
+    }
+    ok_run = {"id": 42, "source": "lazgram_sync", "status": "success", "started_at": new,
+              "finished_at": new, "rows_seen": 10, "rows_written": 10, "error": None}
+    failed_run = {**ok_run, "id": 43, "status": "failed", "error": "boom"}
+    db, conn = _stats_db([totals, cache, ok_run, failed_run])
+
+    stats = asyncio.run(db.get_stats())
+
+    assert stats["live_cache"]["newest_message_at"] == new
+    assert stats["live_cache"]["messages_count"] == 50471
+    assert stats["live_cache"]["last_success_sync"]["id"] == 42
+    assert stats["live_cache"]["last_sync_run"]["status"] == "failed"
+    # the old import is a separate block and does not leak into the freshness fields
+    assert stats["historical_import"]["newest_message_date"] == old
+    assert stats["historical_import"]["messages_count"] == 88034
+    assert stats["historical_import"]["dialogs_by_type"] == [{"type": "Чат", "count": 2}]
+    assert "newest_message_date" not in stats and "dialogs_last_synced" not in stats
+    queries = " ".join(c.args[0] for c in conn.fetchrow.call_args_list)
+    assert "tg_map.message_cache" in queries and "tg_map.sync_run" in queries
+    assert "status = 'success'" in conn.fetchrow.call_args_list[2].args[0]
+
+
+def test_get_stats_survives_missing_sync_run_access():
+    import asyncpg
+
+    totals = {"dialogs_count": 0, "messages_count": 0, "dialogs_last_synced": None,
+              "newest_message_date": None, "oldest_message_date": None}
+    cache = {"messages_count": 0, "chats_count": 0, "newest_message_at": None,
+             "oldest_message_at": None, "last_cached_at": None}
+    db, _ = _stats_db([
+        totals, cache,
+        asyncpg.InsufficientPrivilegeError("denied"),
+        asyncpg.UndefinedTableError("missing"),
+    ])
+
+    stats = asyncio.run(db.get_stats())
+
+    assert stats["live_cache"]["last_success_sync"] == {"unavailable": True}
+    assert stats["live_cache"]["last_sync_run"] == {"unavailable": True}
+    assert stats["live_cache"]["newest_message_at"] is None
+
+
+def test_get_stats_empty_sync_run_is_none():
+    totals = {"dialogs_count": 0, "messages_count": 0, "dialogs_last_synced": None,
+              "newest_message_date": None, "oldest_message_date": None}
+    cache = {"messages_count": 0, "chats_count": 0, "newest_message_at": None,
+             "oldest_message_at": None, "last_cached_at": None}
+    db, _ = _stats_db([totals, cache, None, None])
+    stats = asyncio.run(db.get_stats())
+    assert stats["live_cache"]["last_success_sync"] is None
