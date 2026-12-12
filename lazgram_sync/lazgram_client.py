@@ -9,7 +9,10 @@ structured content. Ошибки — isError=true с текстом причин
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import re
 import os
 from contextlib import AsyncExitStack
 from typing import Any, Optional
@@ -60,10 +63,18 @@ class LazgramClient:
     async def _call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         assert self._session is not None, "LazgramClient используется вне `async with`"
         arguments = {"account": self._config.account, **arguments}
-        result = await self._session.call_tool(name, arguments)
-        text = "".join(getattr(block, "text", "") for block in result.content)
-        if result.isError:
-            raise LazgramError(f"{name}({arguments}): {text}")
+        for attempt in range(3):
+            result = await self._session.call_tool(name, arguments)
+            text = "".join(getattr(block, "text", "") for block in result.content)
+            if not result.isError:
+                break
+            flood = re.search(r"(?:FLOOD_WAIT[_ :]*|retry[_ ]after[^0-9]*)([0-9]+)", text, re.I)
+            max_wait = int(os.environ.get("LAZGRAM_SYNC_MAX_FLOOD_WAIT_SECONDS", "300"))
+            if not flood or attempt == 2 or int(flood[1]) > max_wait:
+                raise LazgramError(f"{name}: {text}")
+            wait = int(flood[1]) + 1
+            logging.getLogger(__name__).warning("FloodWait pause_seconds=%s attempt=%s",wait,attempt+1)
+            await asyncio.sleep(wait)
         try:
             return json.loads(text)
         except json.JSONDecodeError as e:

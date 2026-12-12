@@ -11,6 +11,7 @@ import datetime
 import json
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional
 
 from utils.cache_flags import parse_lazgram_cache_enabled
@@ -73,6 +74,7 @@ class SyncJobConfig:
     account_id: str
     since: Optional[datetime.datetime]
     chats: list[ChatTarget] = field(default_factory=list)
+    backfill: bool = False
     max_pages: int = 200
     cache_enabled: bool = True  # Читается из LAZGRAM_CACHE_ENABLED
     account_key: str = "igor"  # Ключ аккаунта для tg_map (default: "igor")
@@ -85,6 +87,8 @@ class SyncJobConfig:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "SyncJobConfig":
+        if not isinstance(raw, dict):
+            raise ValueError("Конфиг синка должен быть JSON-объектом")
         account_id = raw.get("account_id")
         if not account_id:
             raise ValueError(
@@ -93,9 +97,18 @@ class SyncJobConfig:
                 "(см. list_accounts у mcp_archive_server или SELECT DISTINCT account_id FROM dialogs)."
             )
 
+        max_pages = int(raw.get("max_pages", 200))
+        if not 1 <= max_pages <= 10000:
+            raise ValueError("max_pages должен быть от 1 до 10000")
         default_since = _parse_dt(raw.get("since"))
         chats = []
         for entry in raw.get("chats", []):
+            if not isinstance(entry, dict):
+                raise ValueError("Чат должен быть JSON-объектом")
+            if (entry.get("chat_id") is None) == (not entry.get("username")):
+                raise ValueError("Для чата нужен ровно один chat_id или username")
+            if entry.get("chat_id") is not None and (isinstance(entry["chat_id"], bool) or not isinstance(entry["chat_id"], int)):
+                raise ValueError("chat_id должен быть целым числом")
             chats.append(
                 ChatTarget(
                     chat_id=entry.get("chat_id"),
@@ -113,7 +126,8 @@ class SyncJobConfig:
             account_id=str(account_id),
             since=default_since,
             chats=chats,
-            max_pages=int(raw.get("max_pages", 200)),
+            max_pages=max_pages,
+            account_key=str(raw.get("account_key", "igor")),
             cache_enabled=cache_enabled,
         )
 
@@ -124,3 +138,28 @@ def _parse_dt(value: Any) -> Optional[datetime.datetime]:
     if isinstance(value, datetime.datetime):
         return value
     return datetime.datetime.fromisoformat(str(value))
+
+
+def _allowlist():
+    path = os.environ.get("TG_ARCHIVE_CHATS_FILE", str(Path(__file__).with_name("chats.json")))
+    try:
+        return SyncJobConfig.load_file(path)
+    except (OSError, ValueError, TypeError) as exc:
+        raise ValueError("allowlist_unavailable: chats.json недоступен или некорректен") from exc
+
+
+def require_allowed_chat(chat_id, account_id=None, account_key=None):
+    allowed = _allowlist()
+    if isinstance(chat_id, bool) or not isinstance(chat_id, int) or chat_id not in {c.chat_id for c in allowed.chats}:
+        raise ValueError("chat_not_allowed: chat_id отсутствует в chats.json")
+    if (account_id is not None and account_id != allowed.account_id) or (account_key is not None and account_key != allowed.account_key):
+        raise ValueError("account_not_allowed: аккаунт не соответствует chats.json")
+
+
+def require_allowed_job(job):
+    allowed = _allowlist()
+    targets = {(c.chat_id, c.username) for c in allowed.chats}
+    if job.account_id != allowed.account_id or job.account_key != allowed.account_key:
+        raise ValueError("account_not_allowed: аккаунт не соответствует chats.json")
+    if not job.chats or any((c.chat_id, c.username) not in targets for c in job.chats):
+        raise ValueError("chat_not_allowed: чат отсутствует в chats.json")

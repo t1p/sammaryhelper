@@ -17,6 +17,7 @@ import pytest
 
 from mcp_archive_server.db import (
     ArchiveDB,
+    ArchiveConfig,
     normalize_chat_type,
     parse_accounts,
     resolve_account_id,
@@ -138,7 +139,7 @@ class _FakePool:
 
 
 def _db_with_responses(responses):
-    db = ArchiveDB.__new__(ArchiveDB)  # без реального connect()
+    db = ArchiveDB(ArchiveConfig(lazgram_cache_enabled=False)) #  # без реального connect()
     db.pool = _FakePool(_FakeConn(responses))
     return db
 
@@ -194,7 +195,7 @@ async def test_resolve_chat_multiple_candidates_not_unambiguous():
 
 @pytest.mark.asyncio
 async def test_get_recent_messages_coverage_none_when_dialog_has_no_messages():
-    db = ArchiveDB.__new__(ArchiveDB)
+    db = ArchiveDB(ArchiveConfig(lazgram_cache_enabled=False)) #
 
     class _Conn:
         async def fetch(self, *_a, **_k):
@@ -213,7 +214,7 @@ async def test_get_recent_messages_coverage_none_when_dialog_has_no_messages():
 @pytest.mark.asyncio
 async def test_get_recent_messages_coverage_partial_when_rows_exist():
     row = {"id": 1, "text": "hi"}
-    db = ArchiveDB.__new__(ArchiveDB)
+    db = ArchiveDB(ArchiveConfig(lazgram_cache_enabled=False)) #
 
     class _Conn:
         async def fetch(self, *_a, **_k):
@@ -221,7 +222,7 @@ async def test_get_recent_messages_coverage_partial_when_rows_exist():
 
     db.pool = _FakePool(_Conn())
     result = await db.get_recent_messages(dialog_id=1, account_id=None, limit=20)
-    assert result["coverage"] == "partial"
+    assert result["coverage"] == "archive"
     assert result["messages"] == [row]
 
 

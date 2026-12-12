@@ -78,6 +78,13 @@ async def _insert_dialog(db_conf: dict, dialog_id: int, account_id: str, folder:
         await conn.close()
 
 
+@pytest.fixture(autouse=True)
+def configured_allowlist(tmp_path,monkeypatch):
+    path=tmp_path/"chats.json"
+    path.write_text(json.dumps({"account_id":"+79990001122","chats":[{"chat_id":n} for n in [100,200,300]]}))
+    monkeypatch.setenv("TG_ARCHIVE_CHATS_FILE",str(path))
+
+
 @pytest.fixture()
 def db_config(temp_postgres):
     return ArchiveConfig(**temp_postgres)
